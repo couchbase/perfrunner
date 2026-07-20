@@ -4554,9 +4554,13 @@ class SyncgatewaySettings:
 class DiagEvalSettings:
 
     DEFAULT_RESTART_DELAY = 5  # seconds
+    DEFAULT_RESTART_SERVICES = "kv"
 
     def __init__(self, options: dict):
         self.restart_delay = int(options.get('restart_delay', self.DEFAULT_RESTART_DELAY))
+        self.restart_services = options.get(
+            "restart_services", self.DEFAULT_RESTART_SERVICES
+        ).split()
         payloads = options.get('payloads')
         if payloads:
             self.payloads = payloads.strip().split('\n')
@@ -4842,8 +4846,13 @@ class TestConfig(Config):
                   ns_config:set(option, value).
                   ns_config:command(option, value).
         restart_delay = N
+        restart_services = kv index
         ```
         Multiple command can also be specified on one line separated by comma.
+
+        On-prem, the cluster is restarted `restart_delay` seconds after the payloads run. On
+        Capella, the ns_server ports named in `restart_services` (`kv`, `index`, `n1ql`, `fts`,
+        `cbas`, `eventing`, ...; default `kv`, empty for none) are restarted instead.
         """
         options = self._get_options_as_dict('diag_eval')
         return DiagEvalSettings(options)

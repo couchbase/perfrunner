@@ -2,6 +2,7 @@ import base64
 import json
 import math
 import os
+import shlex
 import time
 from collections import namedtuple
 from collections.abc import Iterator
@@ -961,9 +962,14 @@ class DefaultRestHelper(RestBase):
         url = self._get_api_url(host=host, path='diag/eval')
         return self.post(url=url, data=cmd).text
 
+    def get_auto_failover_settings(self, host: str) -> dict:
+        logger.info(f"Getting auto-failover settings on {host}")
+        url = self._get_api_url(host=host, path="settings/autoFailover")
+        return self.get(url=url).json()
+
     def set_auto_failover(self, host: str, enabled: str, failover_timeouts: list[int],
                           disk_failover_timeout: int):
-        logger.info(f"Setting auto-failover to: {enabled}")
+        logger.info(f"Setting auto-failover on {host} to: {enabled}")
 
         for timeout in failover_timeouts:
             data = {'enabled': enabled,
@@ -2349,6 +2355,42 @@ class CapellaRestBase(DefaultRestHelper):
 
         return resp
 
+    def submit_script_execution(
+        self, cluster_id: str, script: str, timeout_minutes: int = 5
+    ) -> str:
+        """Submit a bash script to be executed on the nodes of a Capella cluster.
+
+        Uses the control plane internal-support script-execution API. Returns the
+        execution id, which can be polled via `get_script_execution`.
+        """
+        base = self.dedicated_client.internal_url
+        url = f"{base}/internal/support/clusters/{cluster_id}/executions"
+        body = {"script": script, "executionTimeoutMinutes": timeout_minutes}
+        resp = self.dedicated_client._urllib_request(
+            url,
+            "POST",
+            params=json.dumps(body),
+            headers=self.dedicated_client.cbc_api_request_headers,
+        )
+        logger.info(
+            f"Capella node script execution payload for cluster {cluster_id}: {pretty_dict(body)}"
+        )
+        resp.raise_for_status()
+        return resp.json()["id"]
+
+    def get_script_execution(self, cluster_id: str, execution_id: str) -> dict:
+        """Fetch the status of a script execution submitted via the CP internal support API."""
+        base = self.dedicated_client.internal_url
+        url = f"{base}/internal/support/clusters/{cluster_id}/executions/{execution_id}"
+        resp = self.dedicated_client._urllib_request(
+            url,
+            "GET",
+            headers=self.dedicated_client.cbc_api_request_headers,
+        )
+        resp.raise_for_status()
+        return resp.json()
+
+
 class CapellaProvisionedRestHelper(CapellaRestBase):
     def hostname_to_cluster_id(self, host: str):
         if len(self.cluster_ids) == 1:
@@ -2358,6 +2400,70 @@ class CapellaProvisionedRestHelper(CapellaRestBase):
             if host in hostnames:
                 return self.cluster_ids[i]
         return None
+
+    def submit_diag_eval_script(
+        self,
+        host: str,
+        cmds: list[str],
+        restart_services: list[str],
+        restart_delay_secs: int = 5,
+        restart_timeout_secs: int = 300,
+    ) -> tuple[str, str, int]:
+        """Run diag/eval payloads on a Capella cluster via the CP script API, then restart ports.
+
+        The script runs on every node, but only the orchestrator runs the payloads. After
+        `restart_delay_secs` it restarts the ns_server ports named in `restart_services` (e.g.
+        `kv`) on every node. The ports are back up when this returns, but not necessarily warmed
+        up yet.
+
+        Returns (cluster_id, execution_id, timeout_secs).
+        """
+        cluster_id = self.hostname_to_cluster_id(host)
+        # The control plane injects a `DP_ADMIN_CREDS` env var (of the form "<user>:<pwd>")
+        # into the script environment for auth. A payload fails the script if it throws (HTTP
+        # 500) or returns an `{error, ...}` tuple (HTTP 200).
+        lines = [
+            f"""set -e
+diag_eval() {{
+    local out code
+    out=$(curl -sS -u "$DP_ADMIN_CREDS" -w '\\n%{{http_code}}' \\
+        http://localhost:{REST_PORT}/diag/eval -d "$1")
+    code=${{out##*$'\\n'}}
+    out=${{out%$'\\n'*}}
+    echo "$out"
+    [[ $code == 200 && $out != "{{error"* ]]
+}}
+
+is_orchestrator=$(diag_eval 'node() =:= mb_master:master_node().')
+[[ $is_orchestrator == true ]] || exit 0
+"""
+        ]
+        lines += [f"diag_eval {shlex.quote(cmd)}" for cmd in cmds]
+        if restart_services:
+            restart_ports = (
+                f"Svcs = [{', '.join(restart_services)}],\n"
+                "{Res, Bad} = rpc:multicall(\n"
+                "    ns_node_disco:nodes_wanted(), erlang, apply,\n"
+                "    [fun () ->\n"
+                "         [{S, ns_ports_manager:restart_port_by_name("
+                "ns_server:get_babysitter_node(), S)}\n"
+                "          || S <- Svcs]\n"
+                "     end, []],\n"
+                f"    {restart_timeout_secs * 1000}),\n"
+                "Errors = [R || R <- Res, not is_list(R)],\n"
+                "Restarted = [S || R <- Res, is_list(R), {S, {ok, P}} <- R, P =/= not_found],\n"
+                "case {Bad, Errors, Svcs -- Restarted} of\n"
+                "    {[], [], []} -> {restarted, Res};\n"
+                "    Failed -> {error, {restart_failed, Failed}}\n"
+                "end."
+            )
+            lines += [f"sleep {restart_delay_secs}", f"diag_eval {shlex.quote(restart_ports)}"]
+        script = "\n".join(lines) + "\n"
+        timeout_secs = restart_delay_secs + restart_timeout_secs + len(cmds) * 5
+        timeout_mins = ((timeout_secs - 1) // 60) + 1
+        execution_id = self.submit_script_execution(cluster_id, script, timeout_mins)
+        logger.info(f"Submitted diag/eval script execution {execution_id} on cluster {cluster_id}")
+        return cluster_id, execution_id, timeout_secs
 
     def get_active_nodes_by_role(self, master_node: str, role: str) -> list[str]:
         cluster_idx = self.cluster_ids.index(self.hostname_to_cluster_id(master_node))

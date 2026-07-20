@@ -1512,6 +1512,37 @@ class CapellaClusterManager(ClusterManagerBase):
                 master, "healthy", timeout_secs, polling_interval_secs
             )
 
+    def configure_ns_server(self):
+        """Run the [diag_eval] payloads on Capella clusters using the CP script API."""
+        diag_eval_settings = self.test_config.diag_eval
+
+        if not diag_eval_settings.payloads:
+            return
+
+        payloads = [payload.strip("'") for payload in diag_eval_settings.payloads]
+
+        for master in self.cluster_spec.masters:
+            autofailover_settings = self.rest.get_auto_failover_settings(master)
+            enabled = str(autofailover_settings["enabled"]).lower()
+            failover_timeouts = [autofailover_settings["timeout"]]
+            disk_failover_timeout = autofailover_settings["failoverOnDataDiskIssues"]["timePeriod"]
+            self.rest.set_auto_failover(master, "false", failover_timeouts, disk_failover_timeout)
+
+            logger.info(f"Running diag/eval payloads on Capella cluster ({master})")
+            _, execution_id, timeout_secs = self.rest.submit_diag_eval_script(
+                master,
+                payloads,
+                diag_eval_settings.restart_services,
+                diag_eval_settings.restart_delay,
+            )
+            self.monitor.wait_for_script_execution(
+                master, execution_id, timeout_secs=timeout_secs + 60
+            )
+            # Restarted ports report "warmup" until their buckets are ready again
+            self.monitor.monitor_node_health(master)
+
+            self.rest.set_auto_failover(master, enabled, failover_timeouts, disk_failover_timeout)
+
 
 class KubernetesClusterManager:
     def __init__(

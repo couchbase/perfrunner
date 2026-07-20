@@ -2148,6 +2148,75 @@ class Monitor:
             f"state '{target_state}'"
         )
 
+    def wait_for_script_execution(
+        self,
+        host: str,
+        execution_id: str,
+        timeout_secs: Optional[int] = None,
+        poll_interval_secs: Optional[int] = None,
+    ) -> dict:
+        """Wait for a Capella CP script execution to complete.
+
+        Requires a Capella (provisioned) rest helper.
+        """
+        timeout_secs = timeout_secs or self.DEFAULT_REBALANCE_JOB_TIMEOUT
+        poll_interval_secs = poll_interval_secs or self.MONITORING_DELAY
+
+        cluster_id = self.rest.hostname_to_cluster_id(host)
+        logger.info(f"Waiting for script execution {execution_id} on cluster {cluster_id}")
+
+        t0 = time.time()
+        retries = 0
+        while time.time() - t0 < timeout_secs:
+            result = self.rest.get_script_execution(cluster_id, execution_id)
+            status = result.get("execution", {}).get("status", "").lower()
+            nodes = result.get("nodes", [])
+
+            if retries % 6 == 0:
+                logger.info(f"Script execution {execution_id} status: {status}")
+            retries += 1
+
+            if status == "success":
+                failed_nodes = []
+                for node in nodes:
+                    exit_code = node.get("exitCode", 0)
+                    node_result_summary = (
+                        f"Script result on node {node.get('nodeHostname')}: "
+                        f"exitCode={exit_code}, stdout={node.get('stdout')}, "
+                        f"stderr={node.get('stderr')}, error={node.get('executionError')}"
+                    )
+
+                    if exit_code != 0:
+                        failed_nodes.append(node)
+                        logger.error(node_result_summary)
+                    else:
+                        logger.info(node_result_summary)
+
+                if failed_nodes:
+                    logger.interrupt(
+                        f"Script execution {execution_id} reported success but "
+                        f"{len(failed_nodes)} node(s) had a non-zero exit code"
+                    )
+
+                logger.info(f"Script execution {execution_id} completed successfully")
+                return result
+
+            if status in ["failed", "failure", "error", "timeout"]:
+                for node in nodes:
+                    logger.error(
+                        f"Script result on node {node.get('nodeHostname')}: "
+                        f"exitCode={node.get('exitCode')}, stdout={node.get('stdout')}, "
+                        f"stderr={node.get('stderr')}, error={node.get('executionError')}"
+                    )
+                logger.interrupt(f"Script execution {execution_id} entered failure state: {status}")
+                return result
+
+            time.sleep(poll_interval_secs)
+
+        logger.interrupt(
+            f"Timed out after {timeout_secs} seconds waiting for script execution {execution_id}"
+        )
+
     def monitor_backup_and_rebalance(self, host: str, timeout: int):
         # Monitor backup and rebalance when they run at the same time
         backup_complete = False

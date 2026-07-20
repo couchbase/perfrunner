@@ -103,6 +103,7 @@ def main():
         ):
             if cm.test_config.collection.collection_map:
                 cm.create_collections()
+            cm.configure_ns_server()
 
         return
 

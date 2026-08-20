@@ -1,0 +1,83 @@
+[test_case]
+scenario = scenarios/rebalance/scale_12_3_6_3_throughput.scenario
+
+[showfast]
+title = Fusion ENABLED, 1 bucket x 750M x 1KB, 80/20 R/W, Power distribution (α=170), 128 vbuckets
+component = fusioncloud
+sub_category = {provider}
+orderby = 09{index:02d}1
+
+[cluster]
+mem_quota = 9250
+initial_nodes = 12
+num_buckets = 1
+num_vbuckets = 128
+enable_n2n_encryption = all
+enable_fusion = true
+show_cp_version = true
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[fusion]
+migration_rate_limit_bytes_per_sec = 1000000000
+num_migrator_threads = 16
+
+[load]
+items = 750000000
+items_tolerance_percent = 1
+size = 1024
+workers = 192
+key_fmtr = hex
+doc_gen = incompressible
+ssl_mode = capella
+
+[extra_access]
+run_extra_access = true
+
+[access]
+creates = 0
+reads = 80
+updates = 20
+deletes = 0
+power_alpha = 170
+items = 750000000
+workers = 192
+ssl_mode = capella
+time = 3600
+
+[access:warmup]
+reads = 100
+updates = 0
+workers = 192
+time = 1800
+
+[rebalance:down_to_3]
+nodes_after = 3
+rebalance_timeout = 18000
+
+[rebalance:up_to_6]
+nodes_after = 6
+rebalance_timeout = 18000
+
+[scenario]
+phases =
+  setup, setup_scale_down_3,
+  wait_for_bg_migration, warmup,
+  max_ops_before_scale_up,
+  wait_for_persistence,
+  scale_up_6, generate_frag,
+  max_ops_after_scale_up,
+  wait_for_persistence,
+  wait_for_bg_migration,
+  scale_down_3, generate_frag,
+  max_ops_after_scale_down
+
+[scenario:warmup]
+type = access
+workload = warmup
+stats = true
+
+[kpi:rebalance_time]
+title = Fusion ENABLED, 1 bucket x 750M x 1KB, no client load, Power distribution (α=170), 128 vbuckets

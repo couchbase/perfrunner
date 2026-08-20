@@ -14,6 +14,7 @@ os.environ.setdefault("WORKER_TYPE", "local")
 from perfrunner.helpers.metrics import KPI  # noqa: E402
 from perfrunner.metrics.promagent import PrometheusAgent  # noqa: E402
 from perfrunner.settings import (  # noqa: E402
+    PhaseSettings,
     RebalanceSettings,
     ScenarioKPISettings,
     ScenarioPhase,
@@ -578,7 +579,7 @@ class OverwriteTest(TestCase):
 
     ITEMS = 750_000_000
 
-    def overwrite_ops(self, fragmentation: int, extra_fraction: float) -> int:
+    def overwrite_settings(self, fragmentation: int, extra_fraction: float):
         test = Mock()
         test.rest.get_auto_compaction_settings.return_value = {
             "autoCompactionSettings": {"magmaFragmentationPercentage": 50}
@@ -592,7 +593,19 @@ class OverwriteTest(TestCase):
 
         with patch.object(PerfTest, "access") as access:
             WorkloadServices(test).overwrite(extra_fraction)
-        return access.call_args.kwargs["settings"].ops if access.called else 0
+        return access.call_args.kwargs["settings"] if access.called else None
+
+    def overwrite_ops(self, fragmentation: int, extra_fraction: float) -> int:
+        settings = self.overwrite_settings(fragmentation, extra_fraction)
+        return settings.ops if settings else 0
+
+    def test_ignores_the_configured_key_skew(self):
+        settings = self.overwrite_settings(0, 0)
+
+        self.assertEqual(settings.power_alpha, 0)
+        self.assertEqual(settings.zipf_alpha, 0)
+        self.assertEqual(settings.working_set, PhaseSettings.WORKING_SET)
+        self.assertEqual(settings.working_set_move_time, PhaseSettings.WORKING_SET_MOVE_TIME)
 
     def test_overwrites_up_to_the_threshold(self):
         self.assertEqual(self.overwrite_ops(0, 0), self.ITEMS)

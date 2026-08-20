@@ -291,6 +291,12 @@ class WorkloadServices:
         overwrite_settings.ops = overwrite_ops
         overwrite_settings.throughput = float("inf")
         overwrite_settings.workers = self.test_config.load_settings.workers
+        # Fragmentation must be spread evenly over the whole key space, so ignore any skewed
+        # key distribution (power law, zipf or working set) configured for the access phases.
+        overwrite_settings.power_alpha = 0
+        overwrite_settings.zipf_alpha = 0
+        overwrite_settings.working_set = PhaseSettings.WORKING_SET
+        overwrite_settings.working_set_move_time = PhaseSettings.WORKING_SET_MOVE_TIME
         PerfTest.access(self.test, settings=overwrite_settings)
 
 

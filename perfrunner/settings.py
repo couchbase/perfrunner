@@ -1,6 +1,7 @@
 import csv
 import itertools
 import json
+import math
 import os
 import re
 from collections.abc import Iterable, Iterator
@@ -21,6 +22,7 @@ from perfrunner.helpers.misc import (
     SafeEnum,
     creds_tuple,
     maybe_atoi,
+    parse_duration_to_secs,
     run_aws_cli_command,
     target_hash,
     try_json_decode,
@@ -3961,6 +3963,177 @@ class ColumnarSettings:
         self.storage_partitions = int(options.get("storage_partitions", 0))
 
 
+class ColumnarVectorSettings:
+
+    VECTOR_FIELD = "emb"
+    VECTOR_DIMENSION = 384
+    VECTOR_SIMILARITY = "cosine"
+    TRAIN_LIST_FRACTION = 0.1
+    K_MULTIPLIER = 2
+    TOP_K_RESULTS = 100
+    NUM_QUERIES = 10_000
+    QUERY_CONCURRENCIES = "1,10"
+    MIN_PROBE_FRACTIONS = "0.1"
+    QUERY_STRUCTURES = "simple"
+    RUN_QUERY_PHASE = "true"
+    QUERY_TIMEOUT = "300s"
+    CAPTURE_QUERY_PLANS = "false"
+    DRAIN_TIMEOUT_S = 4 * 3600
+    SCENARIO_BUDGET_S = 3600
+    LID_BUCKETS = 3
+    EXPECTED_DOC_COUNT = 0
+    RUN_FILTERED_SCENARIOS = "false"
+    QUERY_PHASE_STATS = "false"
+    VECTOR_COLLECTION = "reviews"
+    VECTOR_SCOPE = "scope-1"
+    CREATE_INDEX = "true"
+    MUTATION_PASSES = 3
+    STAGING_S3_URI = ""
+
+    # Unknown keys are rejected here, not by CREATE INDEX after the ingest.
+    INDEX_PARAM_TYPES = {
+        "epsilon": float,
+        "rng_factor": float,
+        "train_list_fraction": float,
+        "cross_pollination_m": int,
+        "num_clusters": int,
+        "quantization": str,
+    }
+
+    @classmethod
+    def _parse_index_param_variants(cls, raw: str) -> list[tuple[str, dict]]:
+        variants = []
+        for chunk in raw.split("|"):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            if chunk.lower() in ("baseline", "default"):
+                variants.append((chunk.lower(), {}))
+                continue
+            params = {}
+            for pair in chunk.split(","):
+                pair = pair.strip()
+                if not pair:
+                    continue
+                if "=" not in pair:
+                    raise ValueError(
+                        f"index_param_variants: {pair!r} is not key=value (variant {chunk!r})"
+                    )
+                key, _, value = pair.partition("=")
+                key, value = key.strip(), value.strip()
+                if key not in cls.INDEX_PARAM_TYPES:
+                    raise ValueError(
+                        f"index_param_variants: unknown VTREE option {key!r}. "
+                        f"Known: {sorted(cls.INDEX_PARAM_TYPES)}"
+                    )
+                params[key] = cls.INDEX_PARAM_TYPES[key](value)
+            if "num_clusters" in params and "train_list_fraction" in params:
+                raise ValueError(
+                    f"index_param_variants: variant {chunk!r} sets both num_clusters and "
+                    f"train_list_fraction, which are mutually exclusive in the VTREE WITH clause"
+                )
+            if params:
+                variants.append((",".join(f"{k}={v}" for k, v in params.items()), params))
+        return variants
+
+    def __init__(self, options: dict):
+        self.vector_field = options.get("vector_field", self.VECTOR_FIELD)
+        self.vector_dimension = int(options.get("vector_dimension", self.VECTOR_DIMENSION))
+        self.vector_similarity = options.get("vector_similarity", self.VECTOR_SIMILARITY)
+        self.train_list_fraction = float(
+            options.get("train_list_fraction", self.TRAIN_LIST_FRACTION)
+        )
+        self.vector_index_seed = (
+            int(options["vector_index_seed"]) if options.get("vector_index_seed") else None
+        )
+        self.quantizations = [
+            q.strip() for q in options.get("quantizations", "").split(",") if q.strip()
+        ]
+        self.epsilon = float(options["epsilon"]) if options.get("epsilon") else None
+        self.index_param_variants = self._parse_index_param_variants(
+            options.get("index_param_variants", "")
+        )
+
+        include_fields = options.get("include_fields", "")
+        self.include_fields = [f.strip() for f in include_fields.split(",") if f.strip()]
+
+        self.k_multiplier = int(options.get("k_multiplier", self.K_MULTIPLIER))
+        self.k_multipliers = [
+            int(k) for k in options.get("k_multipliers", "").split(",") if k.strip()
+        ]
+        self.drain_timeout_s = int(options.get("drain_timeout_s", self.DRAIN_TIMEOUT_S))
+        self.caselaw_regimes = [
+            r.strip() for r in options.get("caselaw_regimes", "").split(",") if r.strip()
+        ]
+        self.top_k_results = int(options.get("top_k_results", self.TOP_K_RESULTS))
+        self.top_k_values = [
+            int(k) for k in options.get("top_k_values", "").split(",") if k.strip()
+        ]
+        self.num_queries = int(options.get("num_queries", self.NUM_QUERIES))
+        self.filtered_num_queries = int(options.get("filtered_num_queries", 0))
+
+        self.min_probe_fractions = [
+            float(p)
+            for p in options.get("min_probe_fractions", self.MIN_PROBE_FRACTIONS)
+            .replace(",", " ")
+            .split()
+        ]
+        self.query_concurrencies = [
+            int(c)
+            for c in options.get("query_concurrencies", self.QUERY_CONCURRENCIES)
+            .replace(",", " ")
+            .split()
+        ]
+
+        self.ground_truth_s3_path = options.get("ground_truth_s3_path")
+
+        self.run_query_phase = maybe_atoi(options.get("run_query_phase", self.RUN_QUERY_PHASE))
+
+        self.query_timeout = options.get("query_timeout", self.QUERY_TIMEOUT)
+        self.query_timeout_s = parse_duration_to_secs(self.query_timeout)
+        if math.isnan(self.query_timeout_s):
+            logger.interrupt(f"query_timeout {self.query_timeout!r} is not a duration such as 300s")
+
+        self.scenario_budget_s = int(options.get("scenario_budget_s", self.SCENARIO_BUDGET_S))
+
+        self.capture_query_plans = maybe_atoi(
+            options.get("capture_query_plans", self.CAPTURE_QUERY_PLANS)
+        )
+
+        self.lid_buckets = int(options.get("lid_buckets", self.LID_BUCKETS))
+
+        self.run_filtered_scenarios = maybe_atoi(
+            options.get("run_filtered_scenarios", self.RUN_FILTERED_SCENARIOS)
+        )
+
+        self.query_phase_stats = maybe_atoi(
+            options.get("query_phase_stats", self.QUERY_PHASE_STATS)
+        )
+
+        self.vector_collection = options.get("vector_collection", self.VECTOR_COLLECTION)
+        self.vector_scope = options.get("vector_scope", self.VECTOR_SCOPE)
+
+        self.create_index = maybe_atoi(options.get("create_index", self.CREATE_INDEX))
+
+        self.mutation_passes = int(options.get("mutation_passes", self.MUTATION_PASSES))
+
+        self.staging_s3_uri = options.get("staging_s3_uri", self.STAGING_S3_URI)
+
+        self.expected_doc_count = int(options.get("expected_doc_count", self.EXPECTED_DOC_COUNT))
+
+        self.query_structures = [
+            s
+            for s in options.get("query_structures", self.QUERY_STRUCTURES)
+            .replace(",", " ")
+            .split()
+        ]
+
+        seed_globs = options.get("seed_file_include", "")
+        self.seed_file_include = [g.strip() for g in seed_globs.split(",") if g.strip()]
+        remainder_globs = options.get("remainder_file_include", "")
+        self.remainder_file_include = [g.strip() for g in remainder_globs.split(",") if g.strip()]
+
+
 class AuditSettings:
 
     ENABLED = True
@@ -5481,6 +5654,11 @@ class TestConfig(Config):
     def columnar_settings(self) -> ColumnarSettings:
         options = self._get_options_as_dict("columnar")
         return ColumnarSettings(options)
+
+    @property
+    def columnar_vector_settings(self) -> ColumnarVectorSettings:
+        options = self._get_options_as_dict("columnar_vector")
+        return ColumnarVectorSettings(options)
 
     @property
     def audit_settings(self) -> AuditSettings:

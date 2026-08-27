@@ -1,0 +1,4 @@
+- name: reviewsEmbBtreeIdx
+  dataset: reviews
+  elements:
+    - "emb"

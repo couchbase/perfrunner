@@ -31,6 +31,8 @@ from perfrunner.utils.terraform import SERVICES_CAPELLA_TO_PERFRUNNER, ControlPl
 
 MAX_RETRY = 20
 RETRY_DELAY = 10
+# Bounds a hung request; a Timeout is retried like a connection error.
+REST_TIMEOUT = 300
 
 # Used ports, named to match doc:
 # https://docs.couchbase.com/server/current/install/install-ports.html#detailed-port-description
@@ -84,12 +86,16 @@ def redact(text) -> str:
 def retry(method: Callable, *args, **kwargs):
     r = namedtuple('request', ['url', 'text'])('', '')
     url = kwargs.get('url')
-    for _ in range(MAX_RETRY):
+    for attempt in range(1, MAX_RETRY + 1):
         try:
             r = method(*args, **kwargs)
             r.raise_for_status()
             return r
-        except ConnectionError:
+        except (ConnectionError, requests.exceptions.Timeout) as e:
+            logger.warning(
+                f"{type(e).__name__} on {url} (attempt {attempt}/{MAX_RETRY}), "
+                f"retrying in {RETRY_DELAY * 2}s: {e}"
+            )
             time.sleep(RETRY_DELAY * 2)
             continue
         except requests.exceptions.HTTPError as e:
@@ -134,6 +140,7 @@ class RestBase:
     def _get(self, **kwargs) -> requests.Response:
         kwargs.setdefault("auth", self._set_auth(**kwargs))
         kwargs.setdefault("cert", self.client_cert)
+        kwargs.setdefault("timeout", REST_TIMEOUT)
         return requests.get(verify=False, **kwargs)
 
     @retry

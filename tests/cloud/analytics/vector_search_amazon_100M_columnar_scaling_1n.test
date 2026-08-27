@@ -1,0 +1,48 @@
+[test_case]
+test = perfrunner.tests.analytics.ColumnarVectorSearchTest
+
+[showfast]
+title = ANN QPS scaling, 1 node, Amazon Reviews 2023 100M, 384-dim cosine
+component = analyticscloud
+category = vector
+sub_category = {provider}
+orderby = vector_amazon_100M_scaling_a_01n
+
+[stats]
+server_processes = java
+
+[cluster]
+mem_quota = 100
+analytics_mem_quota = 102400
+initial_nodes = 1
+num_buckets = 1
+bucket_name = bench
+
+[analytics]
+dataset_conf_file = tests/analytics/config/vector_search_amazon_100M_datasets_standalone.yaml
+aws_credential_path = /root/.ssh/
+compilerParallelism = 16
+coresMultiplier = 3
+
+[analytics_external_data]
+link_type = s3
+region = us-east-1
+obj_store_name = cbperf-iceberg-binance
+file_format = json
+file_include = *.gz
+
+[columnar_vector]
+vector_field = emb
+vector_dimension = 384
+vector_similarity = cosine
+train_list_fraction = 0.1
+
+epsilon = 1.0
+vector_index_seed = 12345
+include_fields = rating, verified_purchase, main_category, price, timestamp
+k_multiplier = 2
+top_k_results = 100
+num_queries = 2000
+min_probe_fractions = 0.1, 0.11, 0.12, 0.13
+query_concurrencies = 10, 20, 40, 80, 160
+ground_truth_s3_path = s3://cbperf-iceberg-binance/vector-search-amazon/100M/ground_truth/

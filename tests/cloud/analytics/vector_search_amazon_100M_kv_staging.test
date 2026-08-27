@@ -1,0 +1,46 @@
+[test_case]
+test = perfrunner.tests.analytics.ColumnarVectorKVStagingTest
+
+[showfast]
+title = Stage Amazon Reviews 2023 100M into KV and back it up, 4 nodes
+component = analyticscloud
+category = vector
+sub_category = {provider}
+orderby = vector_amazon_100M_kv_staging
+
+[stats]
+server_processes = java
+
+[cluster]
+mem_quota = 100
+analytics_mem_quota = 102400
+initial_nodes = 4 1
+num_buckets = 1
+
+[bucket]
+backend_storage = magma
+eviction_policy = fullEviction
+
+[collection]
+config = collections/1bucket_1scope_2collections_vector_search_amazon.json
+
+[analytics]
+dataset_conf_file = tests/analytics/config/vector_search_amazon_datasets_remote.yaml
+couchbase_link_name = RemoteLink
+aws_credential_path = /root/.ssh/
+
+[columnar_vector]
+vector_collection = reviews
+vector_scope = scope-1
+vector_field = emb
+vector_dimension = 384
+vector_similarity = cosine
+staging_s3_uri = s3://cbperf-iceberg-binance/vector-search-amazon/100M/reviews/
+create_index = false
+run_query_phase = false
+
+[backup]
+obj_staging_dir = /stage
+obj_region = us-east-1
+aws_credential_path = /root/.ssh
+threads = 16

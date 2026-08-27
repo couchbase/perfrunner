@@ -693,6 +693,42 @@ class RemoteLinux(Remote):
         logger.info(f"Running: {cmd}")
         run(cmd)
 
+    @master_client
+    def stage_json_shards_into_kv(
+        self,
+        cluster_spec: ClusterSpec,
+        worker_home: str,
+        master_node: str,
+        s3_uri: str,
+        bucket: str,
+        scope: str,
+        collection: str,
+        generate_key: str = "%seq%",
+        threads: int = 24,
+        staging_dir: str = "/stage/import",
+    ):
+        user, pwd = cluster_spec.rest_credentials
+        s3_uri = s3_uri if s3_uri.endswith("/") else f"{s3_uri}/"
+
+        logger.info(f"Staging {s3_uri} into {bucket}.{scope}.{collection} via {master_node}")
+        script = "stage_json_shards_into_kv.sh"
+        with cd(worker_home), cd("perfrunner"), shell_env(CB_USERNAME=user, CB_PASSWORD=pwd):
+            put(f"scripts/{script}", script)
+            output = run(
+                f"bash {script} {s3_uri} {staging_dir} {master_node} {bucket} "
+                f"{scope}.{collection} '{generate_key}' {threads}",
+                warn_only=True,
+            )
+
+        if output.return_code != 0:
+            logger.interrupt(
+                f"Staging {s3_uri} failed (rc={output.return_code}).\n"
+                f"Stdout: {output.stdout}\nStderr: {output.stderr}"
+            )
+
+        tail = "\n".join(output.stdout.splitlines()[-3:])
+        logger.info(f"Staging finished:\n{tail}")
+
     @all_servers
     def fio(self, config: str) -> str:
         filename = os.path.basename(config)

@@ -1,0 +1,8 @@
+family: vector_search_bigann
+datasets:
+  - name: bigann
+    type: remote
+    source:
+      bucket: bigann
+      scope: _default
+      collection: _default

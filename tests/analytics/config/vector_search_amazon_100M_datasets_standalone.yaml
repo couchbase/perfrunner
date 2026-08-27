@@ -1,0 +1,13 @@
+family: vector_search_amazon
+datasets:
+  - name: reviews
+    type: standalone
+    primary_key_field_names: [doc_id]
+    primary_key_field_types: [bigint]
+    object_store_path: vector-search-amazon/100M/reviews
+
+  - name: items
+    type: standalone
+    primary_key_field_names: [parent_asin]
+    primary_key_field_types: [string]
+    object_store_path: vector-search-amazon/100M/items

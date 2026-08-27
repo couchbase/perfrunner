@@ -129,6 +129,32 @@ def integrate_timeseries(timeseries: list[list[int, float]]) -> tuple[float, flo
     return float(integral), float(seconds[-1] - seconds[0])
 
 
+def per_query_recall(result_ids_list: list, ground_truth_ids: Iterable, k: int) -> np.ndarray:
+    """Recall@k of each query's results against its first k true neighbours (NaN if none)."""
+    recalls = np.full(len(result_ids_list), np.nan)
+    for i, (result_ids, truth_row) in enumerate(zip(result_ids_list, ground_truth_ids)):
+        if truth := {int(x) for x in truth_row[:k]}:
+            recalls[i] = len({int(x) for x in result_ids[:k]} & truth) / len(truth)
+    return recalls
+
+
+def estimate_lid(distances: np.ndarray) -> np.ndarray:
+    """Levina-Bickel MLE of local intrinsic dimensionality per row of neighbour distances.
+
+    Rows with fewer than three positive, finite distances yield NaN.
+    """
+    lid = np.full(distances.shape[0], np.nan)
+    for i, row in enumerate(distances):
+        r = row[np.isfinite(row) & (row > 0)]
+        if r.size < 3:
+            continue
+        r = np.sort(r)
+        denom = np.log(r[:-1] / r[-1]).mean()
+        if denom < 0:
+            lid[i] = -1.0 / denom
+    return lid
+
+
 # (collector, metric) pairs naming the cbft RSS series, in preference order. The
 # OS-level `ps` sample is the most direct measure of process memory, but the
 # collector behind it is on-prem only, so fall back to the Prometheus-backed
@@ -417,13 +443,16 @@ class MetricHelper:
 
     def n1ql_vector_recall_and_accuracy(self, k: int, probe: int,  value: float,
                                         metric: str, custom_title_postfix: str = None,
-                                        num_queries: int = None) -> Metric:
+                                        num_queries: int = None,
+                                        metric_id_suffix: str = None) -> Metric:
         metric_id = f'{metric}_{k}_{probe}_{self.test_config.name}'
+        if metric_id_suffix:
+            metric_id = f'{metric_id}_{metric_id_suffix}'
         # Number of queries actually evaluated; titles fall back to 1000.
         title_prefix = f"{metric}@{k}, probes-{probe} across {num_queries or 1000} queries"
         if custom_title_postfix:
             title_prefix = title_prefix + f" {custom_title_postfix}"
-        metric_id = metric_id.replace('.', '')
+        metric_id = metric_id.replace('.', '').replace('=', '').replace(',', '_')
         title = f'{title_prefix}, {self._title}'
         return self._metric(
             round(value, 3),
@@ -521,6 +550,91 @@ class MetricHelper:
 
         return self._metric(round(bytes_to_gib(byte_seconds) / 3600, 2),
                             metric_id=metric_id, title=title, chirality=-1)
+
+    def columnar_vector_index_build_time(
+        self, elapsed_time: float, custom_title_postfix: str = None, metric_id_suffix: str = None
+    ) -> Metric:
+        metric_id = f"{self.test_config.name}_vtree_build_time"
+        if metric_id_suffix:
+            metric_id = f"{metric_id}_{metric_id_suffix}"
+        title = "VTREE Index Build Time (sec)"
+        if custom_title_postfix:
+            title = f"{title} {custom_title_postfix}"
+        title = f"{title}, {self._title}"
+        return self._metric(
+            round(elapsed_time, 1),
+            metric_id=metric_id,
+            title=title,
+            chirality=-1,
+            extra={"subCategory": "Index"},
+        )
+
+    def columnar_vector_index_size(
+        self,
+        index_size_bytes: float,
+        index_type: str = "VTREE",
+        custom_title_postfix: str = None,
+        metric_id_suffix: str = None,
+    ) -> Metric:
+        metric_id = f"{self.test_config.name}_{index_type.lower()}_index_size"
+        if metric_id_suffix:
+            metric_id = f"{metric_id}_{metric_id_suffix}"
+        title = f"{index_type} Index Size (MB)"
+        if custom_title_postfix:
+            title = f"{title} {custom_title_postfix}"
+        title = f"{title}, {self._title}"
+        return self._metric(
+            int(bytes_to_mib(index_size_bytes)),
+            metric_id=metric_id,
+            title=title,
+            chirality=-1,
+            extra={"subCategory": "Index"},
+        )
+
+    def columnar_vector_qps(
+        self,
+        qps: float,
+        concurrency: int,
+        custom_title_postfix: str = None,
+        metric_id_suffix: str = None,
+    ) -> Metric:
+        metric_id = f"{self.test_config.name}_vtree_qps_c{concurrency}"
+        if metric_id_suffix:
+            metric_id = f"{metric_id}_{metric_id_suffix}"
+        title = f"Query Throughput (QPS), concurrency={concurrency}"
+        if custom_title_postfix:
+            title = f"{title} {custom_title_postfix}"
+        title = f"{title}, {self._title}"
+        return self._metric(
+            round(qps, 1),
+            metric_id=metric_id,
+            title=title,
+            chirality=1,
+            extra={"subCategory": "Throughput"},
+        )
+
+    def columnar_vector_query_latency(
+        self,
+        percentile: Number,
+        latency_ms: float,
+        concurrency: int,
+        custom_title_postfix: str = None,
+        metric_id_suffix: str = None,
+    ) -> Metric:
+        metric_id = f"{self.test_config.name}_vtree_p{percentile}_latency"
+        if metric_id_suffix:
+            metric_id = f"{metric_id}_{metric_id_suffix}"
+        title = f"P{percentile} Query Latency (ms), concurrency={concurrency}"
+        if custom_title_postfix:
+            title = f"{title} {custom_title_postfix}"
+        title = f"{title}, {self._title}"
+        return self._metric(
+            adaptive_round(latency_ms),
+            metric_id=metric_id,
+            title=title,
+            chirality=-1,
+            extra={"subCategory": "Latency"},
+        )
 
     def fts_index_with_latency(self, elapsed_time: float) -> Metric:
         metric_id = self.test_config.name.replace("latency", "index_time")

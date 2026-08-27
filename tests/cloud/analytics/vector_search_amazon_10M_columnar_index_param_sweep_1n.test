@@ -1,0 +1,54 @@
+[test_case]
+test = perfrunner.tests.analytics.ColumnarVectorIndexParamSweepTest
+
+[showfast]
+title = ANN recall vs VTREE build parameters (epsilon, cross_pollination_m), 1 node (16 vCPU/128GB), Amazon Reviews 2023 10M, 384-dim cosine
+component = analyticscloud
+category = vector
+sub_category = {provider}
+orderby = vector_amazon_10M_index_param_sweep
+
+[stats]
+server_processes = java
+
+[cluster]
+mem_quota = 100
+analytics_mem_quota = 102400
+initial_nodes = 1
+num_buckets = 1
+bucket_name = bench
+
+[analytics]
+dataset_conf_file = tests/analytics/config/vector_search_amazon_10M_datasets_standalone.yaml
+aws_credential_path = /root/.ssh/
+
+[analytics_external_data]
+link_type = s3
+region = us-east-1
+obj_store_name = cbperf-iceberg-binance
+file_format = json
+file_include = *.gz
+
+[columnar_vector]
+vector_field = emb
+vector_dimension = 384
+vector_similarity = cosine
+train_list_fraction = 0.1
+include_fields = rating, verified_purchase, main_category, price, timestamp
+top_k_results = 100
+
+vector_index_seed = 12345
+
+index_param_variants = baseline | epsilon=0.0 | epsilon=0.05 |
+                       cross_pollination_m=8 | train_list_fraction=0.5
+
+k_multiplier = 2
+
+min_probe_fractions = 0.1, 1.0
+
+query_concurrencies = 1
+
+num_queries = 2000
+
+run_query_phase = true
+ground_truth_s3_path = s3://cbperf-iceberg-binance/vector-search-amazon/10M/ground_truth/

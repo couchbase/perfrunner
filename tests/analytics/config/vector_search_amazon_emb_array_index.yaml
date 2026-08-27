@@ -1,0 +1,5 @@
+- name: reviewsEmbArrayIdx
+  dataset: reviews
+  elements:
+    - "UNNEST emb: DOUBLE"
+  unknown_modifier: EXCLUDE

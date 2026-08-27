@@ -1,0 +1,15 @@
+family: vector_search_amazon
+datasets:
+  - &base
+    name: reviews
+    type: remote
+    source: &source
+      bucket: bucket-1
+      scope: scope-1
+      collection: reviews
+
+  - <<: *base
+    name: items
+    source:
+      <<: *source
+      collection: items

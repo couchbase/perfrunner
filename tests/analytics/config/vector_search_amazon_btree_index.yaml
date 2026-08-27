@@ -1,0 +1,4 @@
+- name: reviewsRatingIdx
+  dataset: reviews
+  elements:
+    - "rating: BIGINT"

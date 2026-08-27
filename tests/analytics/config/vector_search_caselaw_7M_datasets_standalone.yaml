@@ -1,0 +1,7 @@
+family: vector_search_caselaw
+datasets:
+  - name: caselaw
+    type: standalone
+    primary_key_field_names: [doc_id]
+    primary_key_field_types: [bigint]
+    object_store_path: vector-search-caselaw/7M/caselaw

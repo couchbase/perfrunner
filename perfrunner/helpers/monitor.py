@@ -1240,6 +1240,118 @@ class Monitor:
                 time.sleep(self.POLLING_INTERVAL_ANALYTICS)
         return num_items
 
+    @staticmethod
+    def _sum_seqno_lag(payload) -> Optional[int]:
+        found = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if k == "seqnoLag":
+                        try:
+                            found.append(int(v))
+                        except (TypeError, ValueError):
+                            pass
+                    else:
+                        walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+
+        walk(payload)
+        return sum(found) if found else None
+
+    def get_seqno_lag(self, analytics_node: str) -> Optional[int]:
+        try:
+            return self._sum_seqno_lag(self.rest.get_ingestion_v2(analytics_node))
+        except Exception as e:
+            logger.warning(f"analytics/status/ingestion/v2 unavailable: {e!r}")
+            return None
+
+    BACKLOG_APPEAR_S = 60
+    DRAIN_SETTLE_POLLS = 2
+    DRAIN_POLL_S = 1
+
+    # monitor_data_synced tracks item count, which updates never change; seqnoLag counts unapplied
+    # mutations.
+    def monitor_mutations_drained(
+        self, analytics_node: str, expected_mutations: int, timeout_s: int
+    ) -> tuple[int, int, bool, float]:
+        probe = self.get_seqno_lag(analytics_node)
+        if probe is None:
+            logger.interrupt(
+                f"cannot read a mutation backlog from {analytics_node}: "
+                f"analytics/status/ingestion/v2 reports no seqnoLag, so the drain cannot be timed."
+            )
+
+        logger.info(
+            f"Waiting for {expected_mutations:,} mutations to drain (seqnoLag -> 0, "
+            f"backlog now {probe:,})"
+        )
+        t0 = last_log = time.time()
+        peak = probe
+        zeros = 0
+        seen_backlog = probe > 0
+        completed = False
+        lag = probe
+        drained_at = None
+
+        while True:
+            time.sleep(self.DRAIN_POLL_S)
+            reading = self.get_seqno_lag(analytics_node)
+            now = time.time()
+            if reading is None:
+                logger.warning(
+                    f"seqnoLag became unavailable mid-drain; counting only the "
+                    f"{peak - lag:,} drained by the last reading"
+                )
+                break
+            lag = reading
+            peak = max(peak, lag)
+
+            if lag > 0:
+                seen_backlog = True
+                zeros = 0
+                drained_at = None
+                if now - last_log >= self.POLLING_INTERVAL_ANALYTICS:
+                    last_log = now
+                    pct = 100 * (1 - lag / peak) if peak else 0
+                    logger.info(
+                        f"remaining mutations: {lag:,} (peak {peak:,}, ~{pct:.1f}% drained, "
+                        f"{now - t0:.0f}s elapsed)"
+                    )
+            else:
+                zeros += 1
+                if seen_backlog:
+                    drained_at = drained_at or now
+                    if zeros >= self.DRAIN_SETTLE_POLLS:
+                        completed = True
+                        break
+                elif now - t0 >= self.BACKLOG_APPEAR_S:
+                    logger.warning(
+                        f"seqnoLag stayed 0 for {self.BACKLOG_APPEAR_S}s while expecting "
+                        f"{expected_mutations:,} mutations to drain; check that the link was "
+                        f"disconnected during the mutation phase."
+                    )
+                    break
+
+            if now - t0 > timeout_s:
+                logger.warning(
+                    f"mutation drain hit the {timeout_s}s timeout with {lag:,} still "
+                    f"pending (peak {peak:,}); the rate will be reported over the "
+                    f"{peak - lag:,} that actually drained, not the {expected_mutations:,} "
+                    f"issued"
+                )
+                break
+
+        drain_s = (drained_at if completed else time.time()) - t0
+        final = lag
+        logger.info(
+            f"mutation drain {'finished' if completed else 'TIMED OUT'} in "
+            f"{drain_s:.1f}s; peak backlog {peak:,}, final {final:,}"
+        )
+        return peak, final, completed, drain_s
+
     def monitor_data_synced(
         self,
         data_node: str,
@@ -1298,7 +1410,9 @@ class Monitor:
 
         return source_items
 
-    def monitor_cbas_pending_ops(self, analytics_nodes: list[str]):
+    def monitor_cbas_pending_ops(
+        self, analytics_nodes: list[str], timeout: Optional[float] = None
+    ) -> bool:
         logger.info("Wait until cbas_pending_ops reaches 0")
         cbas_pending_ops_list = [
             "cbas_pending_flush_ops",
@@ -1306,6 +1420,7 @@ class Monitor:
             "cbas_pending_replicate_ops",
         ]
 
+        t0 = time.time()
         while True:
             pending_ops = 0
             for analytics_node in analytics_nodes:
@@ -1315,7 +1430,10 @@ class Monitor:
 
             logger.info(f"cbas pending ops = {pending_ops}")
             if pending_ops == 0:
-                break
+                return True
+            if timeout is not None and time.time() - t0 > timeout:
+                logger.warning(f"cbas pending ops still {pending_ops} after {timeout:.0f}s")
+                return False
 
             time.sleep(self.POLLING_INTERVAL_ANALYTICS)
 

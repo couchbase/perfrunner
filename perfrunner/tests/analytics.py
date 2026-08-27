@@ -1,6 +1,7 @@
 import copy
 import itertools
 import json
+import math
 import os
 import random
 import re
@@ -8,6 +9,8 @@ import threading
 import time
 from collections import defaultdict
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import (
@@ -30,11 +33,14 @@ from requests_toolbelt.adapters import socket_options
 from logger import logger
 from perfrunner.helpers import local
 from perfrunner.helpers.cbmonitor import timeit, with_stats
+from perfrunner.helpers.metrics import estimate_lid, per_query_recall
 from perfrunner.helpers.misc import (
     get_azure_storage_account_key,
     get_cloud_storage_bucket_stats,
+    parse_duration_to_secs,
     pretty_dict,
     remove_nulls,
+    run_aws_cli_command,
 )
 from perfrunner.helpers.rest import (
     ANALYTICS_PORT,
@@ -59,6 +65,7 @@ from perfrunner.settings import (
     AnalyticsExternalTableFormat,
     CH2ConnectionSettings,
     ColumnarSettings,
+    ColumnarVectorSettings,
     TestConfig,
 )
 from perfrunner.tests import PerfTest
@@ -362,6 +369,8 @@ class StandaloneDatasetDef(BaseDatasetDef):
     # Derived datasets are created from a query once its sources have synced, not ingested
     query: Optional[str] = None
     expected_items: Optional[int] = None
+    # Per-dataset include globs: datasets sharing one prefix differ only by filename.
+    file_include: Optional[list[str]] = None
 
     def __post_init__(self):
         assert len(self.primary_key_field_names) == len(self.primary_key_field_types)
@@ -589,6 +598,58 @@ class IndexDef:
         if self.unknown_modifier:
             unknown = f" {self.unknown_modifier} UNKNOWN KEY"
         return f"CREATE INDEX {name} ON {collection}({', '.join(self.elements)}){unknown}"
+
+
+@dataclass
+class VectorIndexDef:
+    name: str
+    collection: str
+    vector_field: str
+    dimension: int
+    similarity: str
+    train_list_fraction: float
+    include_fields: tuple[str, ...] = ()
+    quantization: Optional[str] = None
+    num_clusters: Optional[int] = None
+    # Unseeded, each build trains on a different sample and recall varies run to run.
+    seed: Optional[int] = None
+    cross_pollination_m: Optional[int] = None
+    rng_factor: Optional[float] = None
+    epsilon: Optional[float] = None
+
+    def create_statement(self) -> str:
+        name, collection = sqlpp_escape([self.name, self.collection])
+        include = f" INCLUDE({', '.join(self.include_fields)})" if self.include_fields else ""
+
+        with_opts = {"dimension": self.dimension, "similarity": self.similarity}
+        # num_clusters replaces train_list_fraction; the WITH clause takes only one.
+        if self.num_clusters is not None:
+            with_opts["num_clusters"] = self.num_clusters
+        else:
+            with_opts["train_list_fraction"] = self.train_list_fraction
+        if self.quantization:
+            with_opts["quantization"] = self.quantization
+        if self.seed is not None:
+            with_opts["seed"] = self.seed
+        if self.cross_pollination_m is not None:
+            with_opts["cross_pollination_m"] = self.cross_pollination_m
+        if self.rng_factor is not None:
+            with_opts["rng_factor"] = self.rng_factor
+        if self.epsilon is not None:
+            with_opts["epsilon"] = self.epsilon
+
+        return (
+            f"CREATE INDEX {name} ON {collection}({self.vector_field} VECTOR){include} "
+            f"TYPE VTREE WITH {json.dumps(with_opts)}"
+        )
+
+    def drop_statement(self) -> str:
+        name, collection = sqlpp_escape([self.name, self.collection])
+        return f"DROP INDEX {collection}.{name}"
+
+
+class VectorIndexRejected(Exception):
+    pass
 
 
 class LinkSet:
@@ -851,6 +912,7 @@ class DatasetConfigParser:
             obj_store_name=self.ext_data_settings.obj_store_name,
             link=self._external_link(),
             object_store_path=config.get("object_store_path"),
+            file_include=config.get("file_include"),
         )
 
     def _create_iceberg_dataset_from_config(self, name: str, config: dict) -> IcebergCollectionDef:
@@ -1036,7 +1098,14 @@ class AnalyticsTest(PerfTest):
         return self.rest_session
 
     def exec_analytics_statement(
-        self, host: str, statement: str, *, verbose: bool = False, with_retry: bool = True
+        self,
+        host: str,
+        statement: str,
+        *,
+        verbose: bool = False,
+        with_retry: bool = True,
+        params: Optional[dict] = None,
+        request_timeout: Optional[float] = None,
     ) -> requests.Response:
         """Execute an analytics statement."""
         if verbose:
@@ -1050,7 +1119,9 @@ class AnalyticsTest(PerfTest):
         )
 
         post_func = self.rest.session_post if with_retry else self.rest._session_post
-        resp = post_func(self.long_query_session(), url=url, data={"statement": statement})
+        data = {"statement": statement} | (params or {})
+        timeout = {"timeout": request_timeout} if request_timeout else {}
+        resp = post_func(self.long_query_session(), url=url, data=data, **timeout)
 
         if verbose:
             logger.info(f"Result: {resp}")
@@ -1410,6 +1481,12 @@ class AnalyticsTest(PerfTest):
 
         self.remote.client_drop_caches()
 
+        if (
+            # cbbackupmgr validates every staging subdirectory, so clear it once per run.
+            staging_dir := self.test_config.backup_settings.obj_staging_dir
+        ) and not self.have_already_restored_data:
+            self.remote.delete_existing_staging_dir(staging_dir)
+
         if self.test_config.restore_settings.use_csp_specific_archive:
             archive += f"/{self.cluster_spec.csp.lower()}"
 
@@ -1427,6 +1504,7 @@ class AnalyticsTest(PerfTest):
             map_data=self.test_config.restore_settings.map_data,
             encrypted=self.test_config.restore_settings.encrypted,
             passphrase=self.test_config.restore_settings.passphrase,
+            filter_keys=self.test_config.restore_settings.filter_keys,
             include_data=self.test_config.restore_settings.include_data,
             env_vars=self.test_config.restore_settings.env_vars,
         )
@@ -1603,9 +1681,18 @@ class AnalyticsTest(PerfTest):
             self.load_tpcds()
 
     def copy_data_from_object_store(
-        self, datasets: list[StandaloneDatasetDef]
+        self,
+        datasets: list[StandaloneDatasetDef],
+        include_override: Optional[dict] = None,
     ) -> tuple[int, float]:
         """Ingest data from cloud object store using COPY FROM.
+
+        include_override maps dataset name -> include globs and wins over both
+        the per-dataset file_include and the test-level one. Datasets absent
+        from the mapping are skipped for this call. It has to be per-dataset
+        because several collections can share one object-store prefix and be
+        separated only by their include globs -- a single flat override would
+        copy one collection's files into another.
 
         Returns the total number of items copied and the total time taken to copy the data.
         """
@@ -1614,9 +1701,16 @@ class AnalyticsTest(PerfTest):
         total_items_copied = 0
         total_copy_time = 0
         for dataset in datasets:
+            if include_override is not None and dataset.name not in include_override:
+                continue
+            include = (
+                include_override[dataset.name]
+                if include_override is not None
+                else dataset.file_include or self.ext_data_settings.file_include
+            )
             statement = dataset.copy_into_statement(
                 file_format=self.ext_data_settings.file_format,
-                include=self.ext_data_settings.file_include,
+                include=include,
             )
             t0 = time.time()
             self.exec_analytics_statement(self.analytics_node, statement, verbose=True)
@@ -3497,3 +3591,1370 @@ class ScanTest(AnalyticsTest):
         self.sync()
         time_taken = self.all_operations()
         self.report_kpi(time_taken)
+
+
+class ColumnarVectorSearchTest(AnalyticsTest):
+    """VTREE build and ANN query KPIs (latency, QPS, Recall@k) on a staged vector dataset.
+
+    The query set and exact ground truth are read from `ground_truth_s3_path`.
+    """
+
+    _metric_id_suffix: Optional[str] = None
+
+    _top_k_override: Optional[int] = None
+
+    PREDICATE_SELECTIVITY_TOLERANCE = 0.001
+    FEASIBILITY_SAMPLE = 20
+    WARMUP_QUERIES = 20
+    FAIL_FAST_ERRORS = 10
+    CLIENT_TIMEOUT_GRACE_S = 60
+    GROUND_TRUTH_DIR = "./vector_ground_truth"
+    MIN_RECALL_QUERIES = 100
+    ITEMS_COLLECTION = "items"
+    JOIN_KEY = "parent_asin"
+    DEFAULT_SCENARIO = "unfiltered"
+    # storageBuffercacheSize defaults to 1/6 of analytics_mem_quota.
+    BUFFER_CACHE_QUOTA_SHARE = 0.167
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.vector_settings: ColumnarVectorSettings = self.test_config.columnar_vector_settings
+        self.vector_collection = self.vector_settings.vector_collection
+        self.vector_scope = self.vector_settings.vector_scope
+        self.vector_index_name = f"ix_{self.vector_collection}_vtree"
+        self._index_overrides: dict = {}
+        self.filtered_predicates: dict[str, str] = {}
+        self._lid: Optional[np.ndarray] = None
+        self._lid_buckets: tuple[np.ndarray, list[str]] = (np.array([]), [])
+
+    @staticmethod
+    def predicate_to_sqlpp(spec: dict, field_prefix: str = "r") -> str:
+        """Translate a predicates.json expression (eq, ne, le, ge, and) into SQL++.
+
+        Must match the ground truth's semantics: `ne None` is IS KNOWN, `eq None` is IS UNKNOWN.
+        """
+        op = spec["op"]
+        if op in ("and", "or"):
+            clauses = [
+                ColumnarVectorSearchTest.predicate_to_sqlpp(c, field_prefix)
+                for c in spec["clauses"]
+            ]
+            return f" {op.upper()} ".join(f"({c})" for c in clauses)
+
+        field = f"{field_prefix}.{spec['field']}"
+        value = spec["value"]
+        if value is None:
+            return f"{field} IS {'KNOWN' if op == 'ne' else 'UNKNOWN'}"
+        literal = json.dumps(value)
+        sql_op = {"eq": "=", "ne": "!=", "le": "<=", "ge": ">="}.get(op)
+        if sql_op is None:
+            raise ValueError(f"unsupported predicate op for SQL++: {op}")
+        return f"{field} {sql_op} {literal}"
+
+    def load_filtered_predicates(self) -> dict[str, str]:
+        path = f"{self.GROUND_TRUTH_DIR}/predicates.json"
+        if not os.path.exists(path):
+            logger.warning(
+                f"{path} not found; skipping filtered scenarios. Stage predicates.json "
+                f"alongside the ground truth to enable them."
+            )
+            return {}
+        with open(path) as f:
+            specs = json.load(f)
+        predicates = {name: self.predicate_to_sqlpp(spec) for name, spec in specs.items()}
+        logger.info(f"loaded {len(predicates)} filter predicates: {list(predicates)}")
+        return predicates
+
+    @property
+    def vector_index(self) -> VectorIndexDef:
+        vs = self.vector_settings
+        opts = {"train_list_fraction": vs.train_list_fraction, "epsilon": vs.epsilon}
+        opts.update(self._index_overrides)
+        return VectorIndexDef(
+            name=self.vector_index_name,
+            collection=self.vector_collection,
+            vector_field=vs.vector_field,
+            dimension=vs.vector_dimension,
+            similarity=vs.vector_similarity,
+            include_fields=tuple(vs.include_fields),
+            seed=vs.vector_index_seed,
+            **opts,
+        )
+
+    BUILD_PROGRESS_INTERVAL_S = 300
+
+    # CREATE INDEX blocks silently; logging storage growth tells a long build from a hang.
+    def _log_build_progress(self, stop: threading.Event):
+        t0 = time.time()
+        last = self.get_columnar_storage_bytes()
+        while not stop.wait(self.BUILD_PROGRESS_INTERVAL_S):
+            try:
+                now = self.get_columnar_storage_bytes()
+                mins = (time.time() - t0) / 60
+                if now is None or now < 0:
+                    logger.info(f"VTREE build: {mins:.0f} min elapsed (storage size unavailable)")
+                    continue
+                delta = (now - last) / 1e9 if last and last > 0 else 0.0
+                logger.info(
+                    f"VTREE build: {mins:.0f} min elapsed, storage {now / 1e9:.1f} GB "
+                    f"({delta:+.2f} GB in the last {self.BUILD_PROGRESS_INTERVAL_S // 60} min)"
+                )
+                last = now
+            except Exception as e:
+                logger.info(f"VTREE build: progress probe failed ({e})")
+
+    @with_stats
+    @timeit
+    def create_vector_index(self):
+        statement = self.vector_index.create_statement()
+        logger.info(f"Creating VTREE index: {statement}")
+        stop = threading.Event()
+        monitor = threading.Thread(target=self._log_build_progress, args=(stop,), daemon=True)
+        monitor.start()
+        try:
+            return self._create_vector_index_blocking(statement)
+        finally:
+            stop.set()
+
+    def _drop_existing_index(self):
+        statement = self.vector_index.drop_statement()
+        logger.info(f"Dropping VTREE index before rebuild: {statement}")
+        resp = self.exec_analytics_statement(
+            self.analytics_node, statement, verbose=True, with_retry=False
+        )
+        if not resp.ok:
+            logger.warning(
+                f"DROP INDEX returned {resp.status_code}: {resp.text}. Continuing -- the "
+                f"following CREATE INDEX will fail loudly if the old index is still present."
+            )
+
+    def _create_vector_index_blocking(self, statement: str):
+        resp = self.exec_analytics_statement(
+            self.analytics_node, statement, verbose=True, with_retry=False
+        )
+        if not resp.ok:
+            raise VectorIndexRejected(
+                f"CREATE INDEX ... TYPE VTREE failed ({resp.status_code}): {resp.text}"
+            )
+
+    def get_columnar_storage_bytes(self) -> Optional[int]:
+        settings = self.rest.get_analytics_settings(self.analytics_node)
+        if not (bucket := settings.get("blobStorageBucket")):
+            logger.warning("No blobStorageBucket in analytics settings; skipping index size")
+            return None
+        scheme = settings.get("blobStorageScheme", "s3")
+        # No per-index size stat exists, so index size is bucket growth across CREATE INDEX.
+        _, size = get_cloud_storage_bucket_stats(
+            f"{scheme}://{bucket}", az_storage_acc=self.cluster_spec.azure_storage_account
+        )
+        return size if size >= 0 else None
+
+    IO_SETTLE_TIMEOUT_S = 3600
+    STORAGE_SETTLE_POLL_S = 60
+    STORAGE_SETTLE_READS = 3
+
+    def get_settled_storage_bytes(self, label: str) -> Optional[int]:
+        """Storage size once pending IO has drained and the bucket size stops changing.
+
+        Bounded by IO_SETTLE_TIMEOUT_S; on timeout the last reading is returned.
+        """
+        t0 = time.time()
+        settled = self.monitor.monitor_cbas_pending_ops(
+            self.analytics_nodes, timeout=self.IO_SETTLE_TIMEOUT_S
+        )
+        sizes = [self.get_columnar_storage_bytes()]
+        while sizes[-1] is not None:
+            recent = sizes[-self.STORAGE_SETTLE_READS :]
+            if len(recent) == self.STORAGE_SETTLE_READS and len(set(recent)) == 1:
+                break
+            if time.time() - t0 > self.IO_SETTLE_TIMEOUT_S:
+                settled = False
+                break
+            time.sleep(self.STORAGE_SETTLE_POLL_S)
+            sizes.append(self.get_columnar_storage_bytes())
+
+        size = sizes[-1]
+        if size is None:
+            return None
+        elapsed = time.time() - t0
+        if settled:
+            logger.info(
+                f"Storage {label}: {size / 1e9:.2f} GB, settled after {elapsed:.0f}s "
+                f"(no pending IO, {self.STORAGE_SETTLE_READS} identical reads)"
+            )
+        else:
+            logger.warning(
+                f"Storage {label}: {size / 1e9:.2f} GB, NOT settled after {elapsed:.0f}s. "
+                f"Pending IO or a changing bucket may make this reading too high."
+            )
+        return size
+
+    def report_index_size(
+        self, storage_before: Optional[int], index_type: str = "VTREE"
+    ) -> Optional[int]:
+        storage_after = self.get_settled_storage_bytes("after index build")
+        if storage_before is None or storage_after is None:
+            logger.warning("Columnar storage size unavailable; skipping index size KPI")
+            return None
+        # Object-storage writes land asynchronously; a non-positive delta is not yet flushed.
+        if (delta := storage_after - storage_before) <= 0:
+            logger.warning(
+                f"Columnar storage grew by {delta} bytes across the index build; "
+                f"skipping index size KPI"
+            )
+            return None
+        logger.info(f"{index_type} index size: {delta / 1e9:.2f} GB")
+        self.reporter.post(
+            *self.metrics.columnar_vector_index_size(
+                delta, index_type, self._metric_id_suffix, self._kpi_suffix()
+            )
+        )
+        return delta
+
+    def ground_truth_files(self) -> list[str]:
+        return ["query_emb.npy", "ground_truth_ids.npy"]
+
+    def fetch_ground_truth_file(self, filename: str, required: bool = True) -> bool:
+        s3_path = self.vector_settings.ground_truth_s3_path
+        dest = os.path.join(self.GROUND_TRUTH_DIR, filename)
+        if os.path.exists(dest):
+            return True
+        logger.info(f"Downloading {s3_path}{filename} to {dest}")
+        if run_aws_cli_command(f"s3 cp {s3_path}{filename} {dest}") is None:
+            if required:
+                logger.interrupt(f"Failed to download {s3_path}{filename}")
+            logger.warning(f"Optional file {s3_path}{filename} not available")
+            return False
+        return True
+
+    def download_query_and_ground_truth_files(self):
+        os.makedirs(self.GROUND_TRUTH_DIR, exist_ok=True)
+        for filename in self.ground_truth_files():
+            self.fetch_ground_truth_file(filename)
+
+        self.fetch_ground_truth_file("ground_truth_scores.npy", required=False)
+
+        if self.vector_settings.run_filtered_scenarios and self.fetch_ground_truth_file(
+            "predicates.json", required=False
+        ):
+            self.filtered_predicates = self.load_filtered_predicates()
+            for name in self.filtered_predicates:
+                self.fetch_ground_truth_file(f"gt_{name}_ids.npy")
+            self.fetch_ground_truth_file("selectivity.json", required=False)
+
+    def assert_predicate_selectivity(self):
+        """Interrupt if a predicate selects a different row count than its ground-truth mask.
+
+        A mismatch would score filtered recall against the wrong truth set.
+        """
+        path = f"{self.GROUND_TRUTH_DIR}/selectivity.json"
+        if not os.path.exists(path):
+            logger.warning(
+                f"{path} not found -- filter predicates cannot be validated against the "
+                f"masks their ground truth was built from. Filtered recall from this run "
+                f"is UNVERIFIED. Stage selectivity.json to enable the check."
+            )
+            return
+
+        with open(path) as f:
+            expected = json.load(f)["predicates"]
+
+        for name, where_clause in self.filtered_predicates.items():
+            if name not in expected:
+                logger.warning(f"selectivity.json has no entry for '{name}'; not validated")
+                continue
+            statement = (
+                f"SELECT VALUE COUNT(1) FROM {self.vector_collection} r WHERE {where_clause}"
+            )
+            resp = self.exec_analytics_statement(self.analytics_node, statement)
+            actual = int(resp.json()["results"][0])
+            want = expected[name]["count"]
+            if want:
+                drift = abs(actual - want) / want
+            else:
+                drift = 0.0 if actual == 0 else math.inf
+            logger.info(
+                f"Predicate '{name}': {actual} rows vs {want} in the mask "
+                f"({drift * 100:.3f}% drift) -- {where_clause}"
+            )
+            if drift > self.PREDICATE_SELECTIVITY_TOLERANCE:
+                logger.interrupt(
+                    f"Predicate '{name}' selects {actual} rows but its ground truth was built "
+                    f"from a mask of {want} ({drift * 100:.2f}% drift, tolerance "
+                    f"{self.PREDICATE_SELECTIVITY_TOLERANCE * 100:.2f}%). Recall would be "
+                    f"measured against the wrong truth set. SQL++ was: {where_clause}"
+                )
+
+    def _build_ann_query(
+        self,
+        query_vector: np.ndarray,
+        min_probe_fraction: float,
+        where_clause: Optional[str],
+        structure: str = "simple",
+        k_multiplier: Optional[int] = None,
+    ) -> str:
+        vs = self.vector_settings
+        vec_literal = json.dumps([round(float(x), 6) for x in query_vector])
+        where = f"WHERE {where_clause} " if where_clause else ""
+        ann = (
+            f"ann_distance(r.{vs.vector_field}, {vec_literal}, "
+            f'"{vs.vector_similarity}", {min_probe_fraction}, '
+            f"{vs.k_multiplier if k_multiplier is None else k_multiplier})"
+        )
+
+        top_k = self._top_k_override or vs.top_k_results
+        if structure == "simple":
+            return (
+                f"SELECT VALUE r.doc_id FROM {self.vector_collection} r {where}"
+                f"ORDER BY {ann} LIMIT {top_k}"
+            )
+
+        nn = (
+            f"WITH nn AS (SELECT r.doc_id AS doc_id, r.{self.JOIN_KEY} AS {self.JOIN_KEY}, "
+            f"r.rating AS rating FROM {self.vector_collection} r {where}"
+            f"ORDER BY {ann} LIMIT {top_k})"
+        )
+        doc_ids = "(SELECT VALUE n.doc_id FROM nn n) AS doc_ids"
+
+        if structure == "medium":
+            return (
+                f"{nn} SELECT {doc_ids}, "
+                f"(SELECT n.rating AS rating, COUNT(*) AS cnt FROM nn n "
+                f"GROUP BY n.rating) AS by_rating"
+            )
+        if structure == "complex":
+            return (
+                f"{nn} SELECT {doc_ids}, "
+                f"(SELECT i.main_category AS category, COUNT(*) AS cnt, "
+                f"AVG(i.price) AS avg_price "
+                f"FROM nn n JOIN {self.ITEMS_COLLECTION} i "
+                # Without indexnl the optimiser hash-joins against a full scan of items.
+                f"ON n.{self.JOIN_KEY} /*+ indexnl */ = i.{self.JOIN_KEY} "
+                f"GROUP BY i.main_category) AS by_category"
+            )
+        raise ValueError(f"unknown query structure: {structure}")
+
+    @staticmethod
+    def _extract_doc_ids(results: list, structure: str) -> list:
+        if structure == "simple":
+            return results
+        if not results:
+            return []
+        return results[0].get("doc_ids", []) or []
+
+    @staticmethod
+    def _server_elapsed_ms(payload: dict) -> Optional[float]:
+        raw = (payload.get("metrics") or {}).get("elapsedTime")
+        if not isinstance(raw, str) or math.isnan(secs := parse_duration_to_secs(raw)):
+            return None
+        return secs * 1000
+
+    def capture_query_plan(self, statement: str, label: str, host: Optional[str] = None):
+        if not self.vector_settings.capture_query_plans:
+            return
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", label).strip("_")
+        # .log so the job's artifact glob archives it.
+        path = f"query_plan_{safe}.log"
+        try:
+            resp = self.exec_analytics_statement(
+                host or self.analytics_node,
+                f"EXPLAIN {statement}",
+                params={"timeout": self.vector_settings.query_timeout},
+            )
+            resp.raise_for_status()
+            plan = resp.json()
+            with open(path, "w") as f:
+                json.dump({"label": label, "statement": statement, "plan": plan}, f, indent=2)
+        except Exception as e:
+            logger.warning(f"Could not capture query plan for '{label}': {e}")
+            return
+        logger.info(
+            f"Query plan for '{label}' (also written to {path}):\n{json.dumps(plan, indent=2)}"
+        )
+
+    @staticmethod
+    def _cache_stats(payload: dict) -> tuple[Optional[int], Optional[float]]:
+        metrics = payload.get("metrics") or {}
+        reads = metrics.get("bufferCachePageReadCount")
+        ratio = metrics.get("bufferCacheHitRatio")
+        if isinstance(ratio, str):
+            try:
+                ratio = float(ratio.rstrip("%"))
+            except ValueError:
+                ratio = None
+        return (int(reads) if isinstance(reads, (int, float)) else None, ratio)
+
+    def _run_single_query(
+        self, statement: str, host: Optional[str] = None
+    ) -> tuple[list, float, Optional[float], Optional[int], Optional[float]]:
+        t0 = time.time()
+        resp = self.exec_analytics_statement(
+            host or self.analytics_node,
+            statement,
+            params={"timeout": self.vector_settings.query_timeout},
+            with_retry=False,
+            request_timeout=self.vector_settings.query_timeout_s + self.CLIENT_TIMEOUT_GRACE_S,
+        )
+        client_ms = (time.time() - t0) * 1000
+        if not resp.ok:
+            try:
+                errors = resp.json().get("errors") or []
+            except ValueError:
+                errors = []
+            detail = "; ".join(f"{e.get('code')} {e.get('msg')}" for e in errors) or resp.text[:300]
+            raise RuntimeError(f"HTTP {resp.status_code}: {detail}")
+        payload = resp.json()
+        reads, ratio = self._cache_stats(payload)
+        return (
+            payload.get("results", []),
+            client_ms,
+            self._server_elapsed_ms(payload),
+            reads,
+            ratio,
+        )
+
+    def run_ann_queries(
+        self,
+        query_emb: np.ndarray,
+        min_probe_fraction: float,
+        concurrency: int,
+        where_clause: Optional[str] = None,
+        structure: str = "simple",
+        k_multiplier: Optional[int] = None,
+        plan_label: str = "",
+    ) -> tuple[list, list, list, list, float]:
+        """Run the query set within scenario_budget_s and return what completed.
+
+        On expiry, unstarted queries are cancelled; running ones finish under the client timeout.
+        """
+        # A list is one predicate per query, each scored against its own ground truth.
+        if isinstance(where_clause, (list, tuple, np.ndarray)):
+            where_clauses = list(where_clause)
+            if len(where_clauses) != len(query_emb):
+                logger.interrupt(
+                    f"{len(where_clauses)} per-query predicates for {len(query_emb)} "
+                    f"queries -- they must align, or recall is computed against "
+                    f"mismatched ground truth."
+                )
+        else:
+            where_clauses = [where_clause] * len(query_emb)
+
+        statements = [
+            self._build_ann_query(vec, min_probe_fraction, wc, structure, k_multiplier)
+            for vec, wc in zip(query_emb, where_clauses)
+        ]
+        result_ids_list = [[] for _ in statements]
+        client_ms = [0.0] * len(statements)
+        server_ms = [0.0] * len(statements)
+        completed = []
+        budget = self.vector_settings.scenario_budget_s
+
+        # One node admits ~16 requests (analyticsHttpThreadCount), so spread over all nodes.
+        query_nodes = self.analytics_nodes or [self.analytics_node]
+        logger.info(
+            f"Distributing {len(statements)} queries over {len(query_nodes)} analytics "
+            f"node(s) at concurrency {concurrency}: {', '.join(query_nodes)}"
+        )
+
+        if plan_label and statements:
+            self.capture_query_plan(statements[0], plan_label, query_nodes[0])
+
+        page_reads: list[int] = []
+        hit_ratios: list[float] = []
+
+        t0 = time.time()
+        failures = 0
+        pool = ThreadPoolExecutor(max_workers=concurrency)
+        try:
+            futures = {
+                pool.submit(self._run_single_query, s, query_nodes[i % len(query_nodes)]): i
+                for i, s in enumerate(statements)
+            }
+            try:
+                for future in as_completed(futures, timeout=budget):
+                    i = futures[future]
+                    try:
+                        results, client_ms[i], srv, reads, ratio = future.result()
+                        if reads is not None:
+                            page_reads.append(reads)
+                        if ratio is not None:
+                            hit_ratios.append(ratio)
+                        result_ids_list[i] = self._extract_doc_ids(results, structure)
+                        server_ms[i] = srv if srv is not None else client_ms[i]
+                        completed.append(i)
+                    except Exception as e:
+                        failures += 1
+                        logger.error(f"ANN query {i} failed: {e}")
+                        if not completed and failures >= self.FAIL_FAST_ERRORS:
+                            logger.error(
+                                f"The first {failures} queries of this scenario all failed; "
+                                f"abandoning it rather than running the remaining "
+                                f"{len(statements) - failures}. Last error: {e}"
+                            )
+                            break
+                    if len(completed) == self.FEASIBILITY_SAMPLE:
+                        rate = len(completed) / max(time.time() - t0, 1e-9)
+                        projected = len(statements) / rate
+                        if projected > budget:
+                            logger.warning(
+                                f"At {rate:.2f} queries/s this scenario needs "
+                                f"{projected / 3600:.1f} h to reach {len(statements)} queries, "
+                                f"but the budget is {budget}s -- it will stop early with roughly "
+                                f"{int(rate * budget)} queries. Lower num_queries or raise "
+                                f"scenario_budget_s if the full set is required."
+                            )
+            except FuturesTimeoutError:
+                cancelled = sum(1 for f in futures if f.cancel())
+                logger.warning(
+                    f"Scenario budget of {budget}s expired after {len(completed)} of "
+                    f"{len(statements)} queries ({cancelled} cancelled). Reporting over the "
+                    f"completed queries only -- raise scenario_budget_s or lower num_queries "
+                    f"if this shape needs the full set."
+                )
+        finally:
+            pool.shutdown(wait=True, cancel_futures=True)
+
+        wall_time = time.time() - t0
+        if page_reads:
+            logger.info(
+                f"Buffer cache over {len(page_reads)} queries: "
+                f"{sum(page_reads):,} page reads total, "
+                f"{sum(page_reads) / len(page_reads):,.0f} mean per query"
+                + (
+                    f", hit ratio {sum(hit_ratios) / len(hit_ratios):.2f}% mean"
+                    if hit_ratios
+                    else ""
+                )
+            )
+        completed.sort()
+        return (
+            [result_ids_list[i] for i in completed],
+            [client_ms[i] for i in completed],
+            [server_ms[i] for i in completed],
+            completed,
+            wall_time,
+        )
+
+    def load_lid_estimates(self) -> Optional[np.ndarray]:
+        path = f"{self.GROUND_TRUTH_DIR}/ground_truth_scores.npy"
+        if not os.path.exists(path):
+            logger.warning(f"{path} not present -- per-LID-bucket recall will be skipped")
+            return None
+
+        # Estimated over the whole file so bucket edges do not depend on num_queries.
+        scores = np.load(path).astype(np.float64)
+        if scores.ndim != 2 or scores.shape[1] < 3:
+            logger.warning(f"unexpected ground_truth_scores shape {scores.shape}; skipping LID")
+            return None
+
+        first, last = np.nanmedian(scores[:, 0]), np.nanmedian(scores[:, -1])
+        if first > last:
+            logger.info(
+                f"ground_truth_scores looks like similarity (median {first:.4f} -> {last:.4f} "
+                f"across neighbours); converting to cosine distance as 1 - s"
+            )
+            scores = 1.0 - scores
+        else:
+            logger.info(
+                f"ground_truth_scores looks like distance (median {first:.4f} -> {last:.4f})"
+            )
+
+        lid = estimate_lid(scores)
+        good = np.isfinite(lid)
+        if not good.any():
+            logger.warning("no usable LID estimates (degenerate neighbour distances); skipping")
+            return None
+        logger.info(
+            f"LID over {int(good.sum())} queries: min {np.nanmin(lid):.2f}, "
+            f"median {np.nanmedian(lid):.2f}, max {np.nanmax(lid):.2f}"
+        )
+        return lid
+
+    def report_recall_by_lid_bucket(
+        self,
+        recalls: np.ndarray,
+        completed: list,
+        min_probe_fraction: float,
+        title: str,
+        id_parts: tuple,
+    ):
+        if self._lid is None:
+            return
+        top_k = self._top_k_override or self.vector_settings.top_k_results
+        idx, names = self._lid_buckets
+        idx = idx[completed]
+        for i, name in enumerate(names):
+            sel = (idx == i) & np.isfinite(recalls)
+            if not sel.any():
+                logger.warning(f"LID bucket {name}: no completed queries in scenario {title}")
+                continue
+            value = float(recalls[sel].mean())
+            logger.info(
+                f"Recall@{top_k} for {title}, {name}: {value:.3f} over {int(sel.sum())} queries"
+            )
+            self.reporter.post(
+                *self.metrics.n1ql_vector_recall_and_accuracy(
+                    top_k,
+                    min_probe_fraction,
+                    value,
+                    "Recall",
+                    f"{title}_{name}",
+                    metric_id_suffix=self._kpi_suffix(*id_parts, f"lid{i}"),
+                )
+            )
+
+    # Equal-count buckets, so every bucket has enough queries for a recall mean.
+    def lid_bucket_labels(self, lid: np.ndarray) -> tuple[np.ndarray, list[str]]:
+        n = self.vector_settings.lid_buckets
+        good = np.isfinite(lid)
+        edges = np.nanquantile(lid[good], np.linspace(0, 1, n + 1))
+        edges[0], edges[-1] = -np.inf, np.inf
+        idx = np.full(lid.shape, -1, dtype=int)
+        idx[good] = np.clip(np.searchsorted(edges[1:-1], lid[good], side="right"), 0, n - 1)
+        bounds = ["min"] + [f"{e:.1f}" for e in edges[1:-1]] + ["max"]
+        names = [f"lid{i}_{bounds[i]}-{bounds[i + 1]}" for i in range(n)]
+        for i, name in enumerate(names):
+            logger.info(f"LID bucket {name}: {int((idx == i).sum())} queries")
+        return idx, names
+
+    # The default scenario and each sweep's first value stay out of the ID, so existing IDs hold.
+    def _kpi_suffix(self, *parts: Optional[str]) -> Optional[str]:
+        suffix = "_".join(p for p in (self._metric_id_suffix, *parts) if p)
+        return suffix.replace(".", "").replace("=", "").replace(",", "_") or None
+
+    def _report_scenario_recall(
+        self,
+        result_ids_list: list,
+        ground_truth_ids: np.ndarray,
+        completed: list,
+        min_probe_fraction: float,
+        title: str,
+        id_parts: tuple,
+    ):
+        if len(completed) < self.MIN_RECALL_QUERIES:
+            logger.warning(
+                f"Scenario '{title}' completed only {len(completed)} of {len(ground_truth_ids)} "
+                f"queries (< {self.MIN_RECALL_QUERIES}); not reporting recall from a sample "
+                f"biased toward fast queries. Lower num_queries or raise scenario_budget_s."
+            )
+            return
+        top_k = self._top_k_override or self.vector_settings.top_k_results
+        gt_depth = ground_truth_ids.shape[1] if ground_truth_ids.ndim == 2 else 0
+        if gt_depth and top_k > gt_depth:
+            logger.info(
+                f"{title}: k={top_k} exceeds the ground truth's depth of {gt_depth}; "
+                f"SUPPRESSING Recall@{top_k}. Latency and QPS are unaffected."
+            )
+            return
+
+        recalls = per_query_recall(result_ids_list, ground_truth_ids[completed], top_k)
+        recall = float(np.nanmean(recalls)) if np.isfinite(recalls).any() else 0.0
+        self.report_recall_by_lid_bucket(recalls, completed, min_probe_fraction, title, id_parts)
+        self.reporter.post(
+            *self.metrics.n1ql_vector_recall_and_accuracy(
+                top_k,
+                min_probe_fraction,
+                recall,
+                "Recall",
+                title,
+                metric_id_suffix=self._kpi_suffix(*id_parts),
+            )
+        )
+
+    @with_stats
+    def query_scenario(self, *args, **kwargs):
+        return self.run_ann_queries(*args, **kwargs)
+
+    def warm_up(
+        self,
+        query_emb: np.ndarray,
+        min_probe_fraction: float,
+        where_clause: Optional[str],
+        structure: str,
+        k_multiplier: Optional[int],
+    ):
+        n = min(self.WARMUP_QUERIES, len(query_emb))
+        if isinstance(where_clause, (list, tuple, np.ndarray)):
+            where_clause = where_clause[:n]
+        t0 = time.time()
+        _, _, _, completed, _ = self.run_ann_queries(
+            query_emb[:n], min_probe_fraction, 1, where_clause, structure, k_multiplier
+        )
+        logger.info(f"Warm-up: {len(completed)} of {n} untimed queries in {time.time() - t0:.1f}s")
+
+    def _run_scenario(
+        self,
+        query_emb: np.ndarray,
+        ground_truth_ids: np.ndarray,
+        min_probe_fraction: float,
+        where_clause: Optional[str],
+        label: str,
+        structure: str = "simple",
+        k_multiplier: Optional[int] = None,
+    ):
+        if len(query_emb) != len(ground_truth_ids):
+            logger.interrupt(
+                f"Scenario '{label}': {len(query_emb)} query vectors but {len(ground_truth_ids)} "
+                f"ground truth rows. Both are indexed by query position and must match."
+            )
+        vs = self.vector_settings
+        title = f"{self._metric_id_suffix}_{label}" if self._metric_id_suffix else label
+        scenario = None if label == self.DEFAULT_SCENARIO else label
+        probe_tag = (
+            f"probe{min_probe_fraction}"
+            if min_probe_fraction != vs.min_probe_fractions[0]
+            else None
+        )
+        kpi_title = (
+            f"{title}_probe{min_probe_fraction}" if len(vs.min_probe_fractions) > 1 else title
+        )
+        run_queries = self.query_scenario if vs.query_phase_stats else self.run_ann_queries
+        self.warm_up(query_emb, min_probe_fraction, where_clause, structure, k_multiplier)
+        for concurrency in vs.query_concurrencies:
+            logger.info(
+                f"Running ANN queries: {title}, min_probe_fraction={min_probe_fraction}, "
+                f"concurrency={concurrency}"
+            )
+            result_ids_list, client_ms, server_ms, completed, wall_time = run_queries(
+                query_emb,
+                min_probe_fraction,
+                concurrency,
+                where_clause,
+                structure,
+                k_multiplier,
+                plan_label=f"{title}_probe{min_probe_fraction}"
+                if concurrency == vs.query_concurrencies[0]
+                else "",
+            )
+            if not completed:
+                logger.warning(f"Scenario '{title}' c={concurrency} completed no queries")
+                continue
+            n = len(completed)
+            logger.info(
+                f"Scenario '{title}' c={concurrency}: {n} queries in {wall_time:.1f}s "
+                f"({n / wall_time:.2f} QPS); latency mean client "
+                f"{sum(client_ms) / n:.0f} ms vs server {sum(server_ms) / n:.0f} ms"
+            )
+
+            # Every concurrency runs the same queries, so recall is reported for the first only.
+            if concurrency == vs.query_concurrencies[0]:
+                self._report_scenario_recall(
+                    result_ids_list,
+                    ground_truth_ids,
+                    completed,
+                    min_probe_fraction,
+                    f"{title}_c{concurrency}",
+                    (scenario,),
+                )
+
+            if concurrency == 1:
+                p99_ms = float(np.percentile(server_ms, 99))
+                logger.info(
+                    f"P99 latency {p99_ms:.0f} ms server-side "
+                    f"({float(np.percentile(client_ms, 99)):.0f} ms as measured client-side)"
+                )
+                self.reporter.post(
+                    *self.metrics.columnar_vector_query_latency(
+                        99, p99_ms, concurrency, kpi_title, self._kpi_suffix(scenario, probe_tag)
+                    )
+                )
+            else:
+                qps = n / wall_time if wall_time > 0 else 0.0
+                self.reporter.post(
+                    *self.metrics.columnar_vector_qps(
+                        qps, concurrency, kpi_title, self._kpi_suffix(scenario, probe_tag)
+                    )
+                )
+
+    def _copy_phase(self, reviews_include: list, with_items: bool) -> tuple[int, float]:
+        datasets = self.dataset_collection.of_type(DatasetType.STANDALONE)
+        override = {}
+        for dataset in datasets:
+            if dataset.name == self.vector_collection:
+                override[dataset.name] = reviews_include
+            elif with_items:
+                override[dataset.name] = dataset.file_include or self.ext_data_settings.file_include
+        return self.copy_data_from_object_store(datasets, include_override=override)
+
+    # COPY INTO matching no files still returns 200; fail here, not at CREATE INDEX.
+    def assert_datasets_not_empty(self):
+        for dataset in self.dataset_collection.of_type(DatasetType.STANDALONE):
+            count = self.get_dataset_items(dataset.name)
+            if count == 0:
+                include = dataset.file_include or self.ext_data_settings.file_include
+                logger.interrupt(
+                    f"Collection '{dataset.name}' ingested 0 items -- COPY INTO matched no "
+                    f"objects. PATH='{dataset.object_store_path}' include={include}. "
+                    f"Check the path and include globs against the actual object keys."
+                )
+            logger.info(f"Collection '{dataset.name}' contains {count} items")
+
+    def get_buffer_cache_bytes(self) -> Optional[int]:
+        try:
+            config = self.rest.get_analytics_config(self.analytics_node, "node")
+        except Exception as e:
+            logger.warning(f"Could not read analytics node config: {e}")
+            return None
+        if (size := config.get("storageBuffercacheSize")) is None:
+            logger.warning(
+                "storageBuffercacheSize absent from the analytics node config; "
+                f"available keys: {sorted(config)[:20]}"
+            )
+            return None
+        return int(size)
+
+    # Heuristic: train_list_fraction of the rows, one float32 vector each.
+    def training_bytes_per_doc(self) -> float:
+        vs = self.vector_settings
+        return vs.train_list_fraction * vs.vector_dimension * 4
+
+    def buffer_cache_advice(self, doc_count: int, cache_bytes: int) -> str:
+        vs = self.vector_settings
+        need_mib = int(
+            doc_count * self.training_bytes_per_doc() / self.BUFFER_CACHE_QUOTA_SHARE / (1 << 20)
+        )
+        max_tlf = cache_bytes / (doc_count * vs.vector_dimension * 4)
+        return (
+            f"Raise analytics_mem_quota (currently "
+            f"{self.test_config.cluster.analytics_mem_quota} MiB) to >= {need_mib} MiB, or lower "
+            f"train_list_fraction to <= {max_tlf:.4f}."
+        )
+
+    def assert_buffer_cache_fits_training_sample(self, doc_count: int):
+        """Interrupt before ANALYZE if the VTREE training sample cannot fit in the buffer cache.
+
+        Otherwise CREATE INDEX fails with an opaque code 25000 once the slow ANALYZE is done.
+        """
+        if (cache := self.get_buffer_cache_bytes()) is None:
+            logger.warning("Skipping the buffer-cache preflight -- size unknown")
+            return
+
+        vs = self.vector_settings
+        sample = doc_count * self.training_bytes_per_doc()
+        gib = 1 << 30
+        nodes = len(self.analytics_nodes)
+        aggregate = cache * nodes
+        logger.info(
+            f"Buffer cache {cache / gib:.2f} GiB per node x {nodes} node(s) = "
+            f"{aggregate / gib:.2f} GiB; VTREE training sample for {doc_count} docs at "
+            f"train_list_fraction={vs.train_list_fraction} is ~{sample / gib:.2f} GiB "
+            f"({sample / cache:.2f}x one node's cache). One node's cache supports up to "
+            f"~{int(cache / self.training_bytes_per_doc())} docs."
+        )
+        if cache < sample <= aggregate:
+            logger.warning(
+                f"VTREE training sample (~{sample / gib:.2f} GiB) exceeds one node's buffer "
+                f"cache ({cache / gib:.2f} GiB) but fits the {nodes}-node aggregate "
+                f"({aggregate / gib:.2f} GiB); CREATE INDEX fails with code 25000 if the "
+                f"trainer does not distribute its sample."
+            )
+        if sample > aggregate:
+            logger.interrupt(
+                f"VTREE training sample (~{sample / gib:.2f} GiB) exceeds the analytics "
+                f"buffer cache ({cache / gib:.2f} GiB). "
+                f"{self.buffer_cache_advice(doc_count, cache)} Or set storageBuffercacheSize "
+                f"explicitly in [analytics]."
+            )
+
+    # VTREE creation fails (code 24001) until the collection is analyzed, whatever use_cbo.
+    def prepare_vector_index_build(self):
+        self.assert_buffer_cache_fits_training_sample(
+            self.get_dataset_items(self.vector_collection)
+        )
+        self.analyze_datasets(
+            self.test_config.analytics_settings.cbo_sample_size,
+            self.test_config.analytics_settings.cbo_sample_seed,
+            self.test_config.analytics_settings.cbo_sample_method,
+            verbose=True,
+        )
+
+    def build_vector_index(self) -> tuple[float, Optional[int]]:
+        storage_before = self.get_settled_storage_bytes("before index build")
+        build_time = self.create_vector_index()
+        self.reporter.post(
+            *self.metrics.columnar_vector_index_build_time(
+                build_time, self._metric_id_suffix, self._kpi_suffix()
+            )
+        )
+        return build_time, self.report_index_size(storage_before)
+
+    def setup_build_after_full_ingest(self):
+        ingestion_stats = self.initial_load_and_sync(create_indexes=False)
+        self.report_ingestion_kpi(ingestion_stats)
+
+        self.assert_datasets_not_empty()
+        self.prepare_vector_index_build()
+        self.build_vector_index()
+
+    def setup_build_after_seed(self):
+        vs = self.vector_settings
+        self.link_manager.create_all()
+        self.create_datasets(verbose=len(self.datasets) <= 25)
+
+        logger.info(f"Seed phase: COPY with include={vs.seed_file_include}")
+        seed_items, seed_time = self._copy_phase(vs.seed_file_include, with_items=True)
+        logger.info(f"Seed phase ingested {seed_items} items in {seed_time:.1f}s")
+        reviews_after_seed = self.get_dataset_items(self.vector_collection)
+
+        self.assert_datasets_not_empty()
+        self.prepare_vector_index_build()
+        self.build_vector_index()
+
+        logger.info(f"Remainder phase: COPY with include={vs.remainder_file_include}")
+        _, rem_time = self._copy_phase(vs.remainder_file_include, with_items=False)
+        rem_items = self.get_dataset_items(self.vector_collection) - reviews_after_seed
+        logger.info(
+            f"Remainder phase ingested {rem_items} items in {rem_time:.1f}s "
+            f"with the VTREE maintained incrementally"
+        )
+        self.report_ingestion_kpi({DatasetType.STANDALONE: (rem_items, rem_time)})
+
+    # The base dispatch knows only bigfun/ch2/tpcds and would skip this family silently.
+    def load_kv_data(self):
+        rs = self.test_config.restore_settings
+        if not rs.backup_repo or not str(rs.backup_storage).startswith("s3://"):
+            logger.interrupt(
+                f"Remote-link datasets need the corpus restored into KV, but no S3 backup "
+                f"archive is configured (backup_storage={rs.backup_storage!r}, "
+                f"backup_repo={rs.backup_repo!r}). Add [restore] to the analytics test config."
+            )
+        logger.info(f"Restoring {rs.backup_repo} from {rs.backup_storage} into KV before linking")
+        self.restore_data()
+
+    # Disk queues only: the base DCP and replica polls can block, and these buckets have no
+    # replicas.
+    def wait_for_persistence(self):
+        for target in self.target_iterator:
+            self.monitor.monitor_disk_queues(target.node, target.bucket)
+
+    def log_buffer_cache_capacity(self):
+        if (cache := self.get_buffer_cache_bytes()) is None:
+            return
+        vs = self.vector_settings
+        max_docs = int(cache / self.training_bytes_per_doc())
+        logger.info(
+            f"Analytics buffer cache is {cache / (1 << 30):.2f} GiB "
+            f"(analytics_mem_quota={self.test_config.cluster.analytics_mem_quota} MiB). "
+            f"At train_list_fraction={vs.train_list_fraction} and "
+            f"dimension={vs.vector_dimension} this supports a VTREE build over up to "
+            f"~{max_docs} docs."
+        )
+
+        nodes = len(self.analytics_nodes)
+        if vs.expected_doc_count and vs.expected_doc_count > max_docs * nodes:
+            logger.interrupt(
+                f"This run declares expected_doc_count={vs.expected_doc_count}, but the "
+                f"buffer cache only supports ~{max_docs} docs at "
+                f"train_list_fraction={vs.train_list_fraction}. "
+                f"{self.buffer_cache_advice(vs.expected_doc_count, cache * nodes)}"
+            )
+
+    def setup(self):
+        self.log_buffer_cache_capacity()
+        if self.vector_settings.seed_file_include:
+            self.setup_build_after_seed()
+        else:
+            self.setup_build_after_full_ingest()
+
+    def benchmark(self):
+        self.download_query_and_ground_truth_files()
+        if self.filtered_predicates:
+            self.assert_predicate_selectivity()
+        self._lid = self.load_lid_estimates()
+        if self._lid is not None:
+            self._lid_buckets = self.lid_bucket_labels(self._lid)
+        local_dir = self.GROUND_TRUTH_DIR
+        vs = self.vector_settings
+        num_queries = vs.num_queries
+
+        query_emb = np.load(f"{local_dir}/query_emb.npy")[:num_queries]
+        ground_truth_ids = np.load(f"{local_dir}/ground_truth_ids.npy")[:num_queries]
+
+        k_mults = vs.k_multipliers or [vs.k_multiplier]
+        # Sweep tags join the label only when swept, so single-value metric ids stay stable.
+        if len(k_mults) > 1:
+            logger.info(f"Sweeping k_multiplier over {k_mults} on one index build")
+
+        top_ks = vs.top_k_values or [vs.top_k_results]
+        if len(top_ks) > 1:
+            gt_depth = ground_truth_ids.shape[1] if ground_truth_ids.ndim == 2 else 0
+            unscorable = [k for k in top_ks if gt_depth and k > gt_depth]
+            logger.info(
+                f"Sweeping top_k (query size) over {top_ks} on one index build. "
+                f"Ground truth is {gt_depth} deep"
+                + (
+                    f"; recall will be SUPPRESSED for k in {unscorable} and only "
+                    f"elapsed time reported there."
+                    if unscorable
+                    else " -- recall is scorable at every k in the sweep."
+                )
+            )
+
+        for min_probe_fraction in vs.min_probe_fractions:
+            for top_k in top_ks:
+                self._top_k_override = top_k if len(top_ks) > 1 else None
+                topk_tag = f"_topk{top_k}" if len(top_ks) > 1 else ""
+                for k_mult in k_mults:
+                    k_tag = f"_k{k_mult}" if len(k_mults) > 1 else ""
+                    k_tag = f"{topk_tag}{k_tag}"
+                    for structure in vs.query_structures:
+                        label = (
+                            self.DEFAULT_SCENARIO
+                            if structure == "simple"
+                            else f"{self.DEFAULT_SCENARIO}_{structure}"
+                        )
+                        self._run_scenario(
+                            query_emb,
+                            ground_truth_ids,
+                            min_probe_fraction,
+                            None,
+                            f"{label}{k_tag}",
+                            structure,
+                            k_mult,
+                        )
+
+                    # Filtered scenarios keep the simple shape and may use a smaller, slower query
+                    # set.
+                    fq = vs.filtered_num_queries or num_queries
+                    for name, where_clause in self.filtered_predicates.items():
+                        filtered_gt = np.load(f"{local_dir}/gt_{name}_ids.npy")[:fq]
+                        self._run_scenario(
+                            query_emb[:fq],
+                            filtered_gt,
+                            min_probe_fraction,
+                            where_clause,
+                            f"{name}{k_tag}",
+                            "simple",
+                            k_mult,
+                        )
+
+    def run(self):
+        self.setup()
+        if self.vector_settings.run_query_phase:
+            self.benchmark()
+        else:
+            logger.info(
+                "run_query_phase is off -- skipping the ANN query workload. "
+                "This run reports ingest/build KPIs only."
+            )
+
+
+class ColumnarVectorIndexParamSweepTest(ColumnarVectorSearchTest):
+    def index_variants(self) -> list[tuple[str, dict]]:
+        return self.vector_settings.index_param_variants or [("baseline", {})]
+
+    def run(self):
+        vs = self.vector_settings
+        variants = self.index_variants()
+        logger.info(
+            f"VTREE index sweep over {[label for label, _ in variants]}: one ingest, "
+            f"{len(variants)} index build(s)"
+        )
+
+        self.log_buffer_cache_capacity()
+        ingestion_stats = self.initial_load_and_sync(create_indexes=False)
+        self.report_ingestion_kpi(ingestion_stats)
+        self.assert_datasets_not_empty()
+        self.prepare_vector_index_build()
+
+        summary = []
+        for i, (label, overrides) in enumerate(variants):
+            self._index_overrides = overrides
+            self._metric_id_suffix = label
+            logger.info(
+                f"=== variant {label} ({i + 1}/{len(variants)}) -- WITH overrides "
+                f"{overrides or '(none: product defaults)'} ==="
+            )
+
+            if i:
+                self._drop_existing_index()
+
+            try:
+                build_time, index_bytes = self.build_vector_index()
+            except VectorIndexRejected as e:
+                logger.warning(
+                    f"{e} -- skipping variant {label}. Check the server's analytics_error.log "
+                    f"for the compilation error."
+                )
+                continue
+            summary.append((label, build_time, index_bytes))
+
+            if vs.run_query_phase:
+                self.benchmark()
+
+        if not summary:
+            logger.interrupt(
+                "No variant built successfully. The corpus is ingested and the cluster is "
+                "intact, so re-run with corrected variants."
+            )
+
+        raw_mb = vs.vector_dimension * 4 * self.get_dataset_items(self.vector_collection) / 1e6
+        width = max(len(label) for label, _, _ in summary)
+        logger.info(f"Index sweep summary (raw float32 vectors = {raw_mb:.0f} MB):")
+        for label, build_time, index_bytes in summary:
+            size_mb = "unavailable" if index_bytes is None else f"{index_bytes / 1e6:.0f} MB"
+            ratio = (
+                "" if index_bytes is None else f" ({100 * index_bytes / 1e6 / raw_mb:.0f}% of raw)"
+            )
+            logger.info(f"  {label:<{width}} build {build_time:>9.1f}s  index {size_mb}{ratio}")
+
+
+class ColumnarVectorQuantizationSweepTest(ColumnarVectorIndexParamSweepTest):
+    DEFAULT_LABEL = "default"
+
+    def index_variants(self) -> list[tuple[str, dict]]:
+        variants = self.vector_settings.quantizations or [self.DEFAULT_LABEL]
+        allowed = {self.DEFAULT_LABEL, "sq4", "sq8"}
+        if bad := [v for v in variants if v.lower() not in allowed]:
+            logger.interrupt(
+                f"unsupported quantization value(s) {bad}. The engine accepts SQ4 and SQ8 "
+                f"(ASX1258), or '{self.DEFAULT_LABEL}' to omit the option entirely -- there "
+                f"is no unquantized mode."
+            )
+        labelled, seen = [], {}
+        for variant in variants:
+            label = variant.lower()
+            seen[label] = seen.get(label, 0) + 1
+            overrides = {} if label == self.DEFAULT_LABEL else {"quantization": variant}
+            labelled.append((label if seen[label] == 1 else f"{label}_rep{seen[label]}", overrides))
+        return labelled
+
+
+class ColumnarVectorCaselawFilteredTest(ColumnarVectorSearchTest):
+    WHERE_FILE = "where_{regime}.json"
+    GT_IDS_FILE = "gt_{regime}_ids.npy"
+    GT_COUNTS_FILE = "gt_{regime}_counts.npy"
+
+    def ground_truth_files(self) -> list[str]:
+        files = []
+        for regime in self.vector_settings.caselaw_regimes:
+            files += [
+                f"query_emb_{regime}.npy",
+                self.GT_IDS_FILE.format(regime=regime),
+                self.GT_COUNTS_FILE.format(regime=regime),
+                self.WHERE_FILE.format(regime=regime),
+            ]
+        return files
+
+    def _load_ragged_gt(self, local_dir: str, regime: str, limit: int) -> np.ndarray:
+        ids = np.load(f"{local_dir}/{self.GT_IDS_FILE.format(regime=regime)}")[:limit]
+        counts = np.load(f"{local_dir}/{self.GT_COUNTS_FILE.format(regime=regime)}")[:limit]
+        # Object array: np.array() on equal-length rows would silently become 2-D.
+        gt = np.empty(len(counts), dtype=object)
+        for i, c in enumerate(counts):
+            gt[i] = ids[i][: int(c)]
+        empty = int((counts == 0).sum())
+        logger.info(
+            f"regime {regime}: {len(gt)} queries, |truth| min {int(counts.min())} / "
+            f"median {int(np.median(counts))} / max {int(counts.max())}"
+            + (f"; {empty} non-satisfiable queries will be excluded from recall" if empty else "")
+        )
+        return gt
+
+    def benchmark(self):
+        vs = self.vector_settings
+        if not vs.caselaw_regimes:
+            logger.interrupt(
+                "caselaw_regimes is empty. Set it to the dataset's own match-rate regimes "
+                "(low, medium, high) -- this test exists to report filtered recall per regime."
+            )
+
+        self.download_query_and_ground_truth_files()
+        local_dir = self.GROUND_TRUTH_DIR
+        n = vs.filtered_num_queries or vs.num_queries
+
+        for regime in vs.caselaw_regimes:
+            where_path = f"{local_dir}/{self.WHERE_FILE.format(regime=regime)}"
+            if not os.path.exists(where_path):
+                logger.interrupt(
+                    f"{where_path} not found. It is produced by the Caselaw staging step from "
+                    f"query_filters.jsonl and holds one SQL++ WHERE clause per query."
+                )
+            with open(where_path) as f:
+                where_clauses = json.load(f)[:n]
+
+            query_emb = np.load(f"{local_dir}/query_emb_{regime}.npy")[:n]
+            gt = self._load_ragged_gt(local_dir, regime, n)
+
+            if not (len(query_emb) == len(gt) == len(where_clauses)):
+                logger.interrupt(
+                    f"regime {regime} is misaligned: {len(query_emb)} vectors, {len(gt)} "
+                    f"truth rows, {len(where_clauses)} predicates. All three are indexed by "
+                    f"query position and must match."
+                )
+
+            for min_probe_fraction in vs.min_probe_fractions:
+                for k_mult in vs.k_multipliers or [vs.k_multiplier]:
+                    label = f"caselaw_{regime}"
+                    if vs.k_multipliers and len(vs.k_multipliers) > 1:
+                        label = f"{label}_k{k_mult}"
+                    self._run_scenario(
+                        query_emb,
+                        gt,
+                        min_probe_fraction,
+                        where_clauses,
+                        label,
+                        "simple",
+                        k_mult,
+                    )
+
+
+# Stages the corpus into KV and backs it up for the remote-link tests; no KPI.
+class ColumnarVectorKVStagingTest(ColumnarVectorSearchTest):
+    def stage_and_back_up(self):
+        vs = self.vector_settings
+        if not vs.staging_s3_uri:
+            logger.interrupt(
+                "staging_s3_uri is not set, so there is nothing to stage. Point it at the "
+                "object-store prefix holding the gzipped JSON-Lines shards, e.g. "
+                "s3://cbperf-iceberg-binance/vector-search-amazon/100M/reviews/"
+            )
+
+        self.remote.extract_cb(worker_home=self.worker_manager.WORKER_HOME)
+        credential = local.read_aws_credential(self.test_config.backup_settings.aws_credential_path)
+        self.remote.create_aws_credential(credential)
+
+        self.remote.stage_json_shards_into_kv(
+            cluster_spec=self.cluster_spec,
+            worker_home=self.worker_manager.WORKER_HOME,
+            master_node=self.data_node,
+            s3_uri=vs.staging_s3_uri,
+            bucket=next(iter(self.target_iterator)).bucket,
+            scope=self.vector_scope,
+            collection=self.vector_collection,
+        )
+
+        self.wait_for_persistence()
+
+        bs = self.test_config.backup_settings
+        self.remote.delete_existing_staging_dir(bs.obj_staging_dir)
+        self.remote.cbbackupmgr_config(
+            self.cluster_spec,
+            self.worker_manager.WORKER_HOME,
+            bs.obj_staging_dir,
+            bs.obj_region,
+            bs.obj_access_key_id,
+        )
+        self.remote.cbbackupmgr_backup(
+            master_node=self.data_node,
+            cluster_spec=self.cluster_spec,
+            threads=bs.threads,
+            compression=bs.compression,
+            storage_type=bs.storage_type,
+            sink_type=bs.sink_type,
+            shards=bs.shards,
+            worker_home=self.worker_manager.WORKER_HOME,
+            obj_staging_dir=bs.obj_staging_dir,
+            obj_region=bs.obj_region,
+            obj_access_key_id=bs.obj_access_key_id,
+        )
+
+    def run(self):
+        self.stage_and_back_up()
+        logger.info(
+            f"Staged {self.vector_settings.staging_s3_uri} into KV and backed it up to "
+            f"{self.cluster_spec.backup}. Point remote-link tests at that archive via "
+            f"[restore]."
+        )
+
+
+class ColumnarVectorIncrementalSyncTest(ColumnarVectorSearchTest):
+    @with_stats
+    def resync_mutations(self, expected_mutations: int) -> tuple[int, float]:
+        remote = self.dataset_collection.of_type(DatasetType.REMOTE)
+        self.link_manager.connect_all(ds.link_name for ds in remote)
+        peak, final, completed, elapsed = self.monitor.monitor_mutations_drained(
+            self.analytics_node, expected_mutations, self.vector_settings.drain_timeout_s
+        )
+
+        # On an incomplete drain count only what drained, or a truncated pass overstates the rate.
+        drained = expected_mutations if completed else max(peak - final, 0)
+        if not completed:
+            logger.warning(
+                f"pass did not fully drain: reporting {drained:,} drained in {elapsed:.0f}s "
+                f"instead of the {expected_mutations:,} issued. This is a LOWER BOUND on "
+                f"the drain rate and the pass is not comparable with a completed one."
+            )
+        if drained < expected_mutations * 0.01:
+            logger.warning(
+                f"only {drained:,} of {expected_mutations:,} mutations drained in "
+                f"{elapsed:.0f}s -- too little to derive a rate from. Reporting nothing "
+                f"for this pass; raise drain_timeout_s or lower [access] items."
+            )
+            return 0, elapsed
+
+        if peak and peak < expected_mutations * 0.5:
+            logger.warning(
+                f"peak backlog {peak:,} is well under the {expected_mutations:,} mutations "
+                f"issued -- the link appears to have drained during the mutation phase, so "
+                f"this pass measures only the remaining tail and the rate is optimistic."
+            )
+        return drained, elapsed
+
+    @with_stats
+    def create_secondary_indexes(self) -> float:
+        t0 = time.time()
+        self.create_analytics_indexes(verbose=True)
+        return time.time() - t0
+
+    def secondary_index_type(self) -> str:
+        if any("UNNEST" in e.upper() for idx in self.indexes for e in idx.elements):
+            return "ARRAY"
+        return "BTREE"
+
+    # mutate_vector swaps embeddings between docs, so vectors move between VTREE clusters.
+    def mutate_source_embeddings(self, pass_num: int):
+        ws = self.test_config.access_settings
+        if ws.modify_doc_loader != "mutate_vector":
+            logger.interrupt(
+                f"[access] modify_doc_loader is {ws.modify_doc_loader!r}, but this test needs "
+                f"'mutate_vector', which moves embeddings between VTREE clusters."
+            )
+        logger.info(f"Mutation pass {pass_num}: permuting embeddings over {ws.items} documents")
+        self.access()
+
+    def run(self):
+        vs = self.vector_settings
+        self.log_buffer_cache_capacity()
+
+        ingestion_stats = self.initial_load_and_sync(create_indexes=False)
+        self.report_ingestion_kpi(ingestion_stats)
+        self.assert_datasets_not_empty()
+
+        # Fail before the index build if this build cannot report a mutation backlog.
+        if self.monitor.get_seqno_lag(self.analytics_node) is None:
+            logger.interrupt(
+                "No seqnoLag in analytics/status/ingestion/v2, so mutation drains cannot be "
+                "timed."
+            )
+        logger.info("seqnoLag is available -- mutation drains can be timed")
+
+        if vs.create_index:
+            self.prepare_vector_index_build()
+            self.build_vector_index()
+        elif self.indexes:
+            logger.info(
+                f"create_index is off but {len(self.indexes)} secondary index(es) are "
+                f"configured -- maintaining them instead of a VTREE."
+            )
+            storage_before = self.get_settled_storage_bytes("before index build")
+            build_time = self.create_secondary_indexes()
+            logger.info(f"Secondary index build took {build_time:.1f}s")
+            self.report_index_size(storage_before, index_type=self.secondary_index_type())
+        else:
+            logger.info("create_index is off and no secondary index is configured -- control run.")
+
+        remote_datasets = self.dataset_collection.of_type(DatasetType.REMOTE)
+        for pass_num in range(1, vs.mutation_passes + 1):
+            self.link_manager.disconnect_all(ds.link_name for ds in remote_datasets)
+            self.mutate_source_embeddings(pass_num)
+            self.wait_for_persistence()
+            mutations, elapsed = self.resync_mutations(self.test_config.access_settings.items)
+            if not mutations:
+                logger.warning(f"pass {pass_num} produced no usable drain measurement; skipping")
+                continue
+            resync_stats = {DatasetType.REMOTE: (mutations, elapsed)}
+            self.log_ingestion_stats(resync_stats)
+            self.report_ingestion_kpi(resync_stats, f"incremental_pass{pass_num}")
+
+        self.get_settled_storage_bytes("after final mutation pass")

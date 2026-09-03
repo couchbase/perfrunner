@@ -1,0 +1,42 @@
+[test_case]
+test = perfrunner.tests.mcp.MCPHttpTest
+use_workers = 1
+
+[showfast]
+title = Streamable HTTP + OAuth, Large tier (8vCPU/16GB), mixed, workers=8
+component = mcp
+category = sizing
+sub_category = HTTP
+
+[cluster]
+mem_quota = 40960
+index_mem_quota = 10240
+initial_nodes = 2
+num_buckets = 1
+
+[bucket]
+replica_number = 0
+
+[secondary]
+indexer.settings.storage_mode = plasma
+
+[mcp_server]
+workers = 8
+version = latest
+tier = large
+transport = http
+oauth_enabled = true
+
+[mcp_workload]
+mix = mixed
+concurrencies = 1 10 100 elastic
+scale_levels = 1 2 5 10
+rps_levels = 50 100 250 500 750 1000 1250 1500 2000
+time = 30
+
+[stats]
+use_prometheus_metrics = true
+# `ps -eo comm` truncates to 15 chars (Linux TASK_COMM_LEN), so PSStats'
+# grep-based PS_CMD needs the truncated name to actually match.
+mcp_processes = couchbase-mcp-s
+client_processes = k6

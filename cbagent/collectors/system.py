@@ -21,7 +21,7 @@ class System(CouchbaseCollector):
 
     def update_metadata(self):
         self.mc.add_cluster()
-        for node in self.nodes + self.workers + self.stellar_gateways:
+        for node in self.nodes + self.workers + self.stellar_gateways + self.mcp_servers:
             self.mc.add_server(node)
 
     def add_stats(self, node, stats):
@@ -84,12 +84,15 @@ class PS(System):
     def __init__(self, settings, test: Optional[PerfTest] = None):
         super().__init__(settings)
 
-        self.sampler = PSStats(hosts=self.nodes,
-                               workers=self.workers,
-                               user=self.ssh_username,
-                               password=self.ssh_password,
-                               interval=self.interval,
-                               stellar_gateways=self.stellar_gateways)
+        self.sampler = PSStats(
+            hosts=self.nodes,
+            workers=self.workers,
+            user=self.ssh_username,
+            password=self.ssh_password,
+            interval=self.interval,
+            stellar_gateways=self.stellar_gateways,
+            mcp_hosts=self.mcp_servers,
+        )
 
     def sample(self):
         for process in self.settings.server_processes:
@@ -102,6 +105,10 @@ class PS(System):
 
         for process in self.settings.stellar_processes:
             for node, stats in self.sampler.get_stellar_samples(process).items():
+                self.add_stats(node, stats)
+
+        for process in self.settings.mcp_processes:
+            for node, stats in self.sampler.get_mcp_samples(process).items():
                 self.add_stats(node, stats)
 
 

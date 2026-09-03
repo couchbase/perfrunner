@@ -17,6 +17,7 @@ from perfrunner.helpers.local import (
 from perfrunner.helpers.misc import get_python_sdk_installation
 from perfrunner.remote.api import (
     CommandTimeout,
+    NetworkError,
     cd,
     env,
     execute,
@@ -31,6 +32,7 @@ from perfrunner.remote.api import (
 from perfrunner.remote.context import (
     all_clients,
     master_client,
+    mcp_servers,
     syncgateway_servers,
 )
 from perfrunner.settings import REPO, ClusterSpec
@@ -747,3 +749,373 @@ class Remote:
                 run(f"for f in {pattern}; do mv $f $f-{uuid4().hex[:6]}; done")
                 get(pattern, local_path=f"./{live_dir}")
                 run(f"mkdir -p {remote_snapshot_dir} && mv {pattern} {remote_snapshot_dir}/")
+
+    K6_VERSION = "0.51.0"
+    MCP_PYTHON_VERSION = "3.11.8"  # matches build_aibench's own pinned pyenv version
+
+    def _install_k6(self):
+        run(
+            "command -v k6 >/dev/null 2>&1 || "
+            f"(curl -sL https://github.com/grafana/k6/releases/download/"
+            f"v{self.K6_VERSION}/k6-v{self.K6_VERSION}-linux-amd64.tar.gz | "
+            f"tar xz --strip-components 1 -C /usr/local/bin "
+            f"k6-v{self.K6_VERSION}-linux-amd64/k6)",
+            warn_only=True,
+        )
+
+    def _build_mcp_venv(self, worker_home: str, python_bin: str):
+        """Create perf-mcp/.venv from `python_bin` install its pip deps."""
+        logger.info(f"Building perf-mcp driver venv (from {python_bin}) + k6")
+        with cd(worker_home), cd("perf-mcp"):
+            run(f"test -d .venv || {python_bin} -m venv .venv")
+            run(".venv/bin/pip install --quiet --upgrade pip")
+            run(".venv/bin/pip install --quiet -r requirements.txt")
+            self._install_k6()
+
+    def _ensure_mcp_servers_python(self) -> str:
+        """Bootstrap pip via apt, then upgrade to python3.11 if the system's is too old."""
+        run(
+            "command -v pip3 >/dev/null 2>&1 || "
+            "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive "
+            "apt-get install -y -qq python3-pip python3-venv)",
+            warn_only=True,
+        )
+        is_new_enough = run(
+            "python3 -c 'import sys; print(int(sys.version_info >= (3, 10)))'",
+            quiet=True,
+            warn_only=True,
+        )
+        if str(is_new_enough).strip() == "1":
+            return "python3"
+
+        pyenv = "/root/.pyenv/bin/pyenv"
+        if run(f"test -x {pyenv}", warn_only=True, quiet=True).succeeded:
+            logger.info("System python3 <3.10; installing via pyenv (already present)")
+            with cd("/root/.pyenv/"):
+                run("git pull")
+            run(f"{pyenv} install -s {self.MCP_PYTHON_VERSION}")
+            return f"/root/.pyenv/versions/{self.MCP_PYTHON_VERSION}/bin/python3"
+
+        logger.info(
+            "System python3 <3.10 (perf-mcp's `mcp` dependency requires >=3.10); "
+            "installing python3.11 via deadsnakes"
+        )
+        run("apt-get install -y -qq software-properties-common", warn_only=True)
+        run("add-apt-repository -y ppa:deadsnakes/ppa", warn_only=True)
+        run("apt-get update -qq", warn_only=True)
+        run(
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3.11 python3.11-venv",
+            warn_only=True,
+        )
+        return "python3.11"
+
+    @staticmethod
+    def _kill_by_pattern(pattern: str):
+        # Not `pkill -f`: the pattern would also appear in THIS command's own argv,
+        # so pkill -f would match and kill the invoking shell too.
+        # Excluding `$$` (this script's own PID) explicitly avoids that self-kill.
+        run(
+            f"ps -eo pid,cmd | grep -E '{pattern}' | grep -v grep | "
+            "awk -v me=$$ '$1 != me {print $1}' | xargs -r kill -9",
+            warn_only=True,
+        )
+
+    @mcp_servers
+    def clean_mcp_servers(self, worker_home: str):
+        """Remove stale MCP-server state left behind on [mcp_servers] hosts.
+
+        A crashed or aborted run can leave server/mock_idp/recorder processes holding their
+        ports, and a stale perf-mcp checkout. perf-http-*.scope units are stopped first: run.sh
+        wraps the server in `systemd-run --scope`, and a scope can outlive its killed process
+        while still holding port 8000, which no process-pattern kill finds.
+        """
+        run(
+            "for u in $(systemctl list-units 'perf-http-*' --all --no-legend "
+            "2>/dev/null | awk '{print $1}'); do systemctl stop \"$u\"; done",
+            warn_only=True,
+        )
+        self._kill_by_pattern(
+            r"run\.sh --protocol http --role server"
+            r"|http/mock_idp\.py"
+            r"|\.venv/bin/couchbase-mcp-server"
+            r"|resource_sampling/recorder\.py"
+        )
+        with cd(worker_home):
+            run("rm -rf perf-mcp", warn_only=True)
+
+    @all_clients
+    def clean_mcp_clients(self):
+        """Kill stale k6/run.sh --role driver processes on [clients] hosts."""
+        self._kill_by_pattern(r"run\.sh --protocol http --role driver|bin/k6")
+
+    @all_clients
+    def clean_mcp_client_results(self, worker_home: str):
+        """Remove driver results and logs left on [clients] hosts by earlier runs."""
+        with cd(worker_home), cd("perf-mcp"):
+            run("rm -rf results mcp_http_*.log", warn_only=True)
+
+    def _install_mcp_server_package(
+        self,
+        worker_home: str,
+        version: str,
+        git_repo: Optional[str] = None,
+        git_branch: Optional[str] = None,
+    ):
+        """Install/verify couchbase-mcp-server itself into perf-mcp/.venv."""
+        if git_branch:
+            # Unreleased server build straight from a git ref.
+            spec = f"couchbase-mcp-server @ git+{git_repo}@{git_branch}"
+            install_flags = "--quiet --force-reinstall --no-cache-dir"
+        else:
+            spec = (
+                f"couchbase-mcp-server=={version}"
+                if version and version != "latest"
+                else "couchbase-mcp-server"
+            )
+            install_flags = "--quiet --upgrade"
+        with cd(worker_home), cd("perf-mcp"):
+            if git_branch:
+                # The spec contains spaces, so it is quoted. GIT_TERMINAL_PROMPT=0 stops git
+                # from waiting on a credential prompt; retries cover transient clone failures.
+                attempts = 3
+                for attempt in range(1, attempts + 1):
+                    try:
+                        with shell_env(GIT_TERMINAL_PROMPT="0"):
+                            run(f".venv/bin/pip install {install_flags} '{spec}'", pty=False)
+                        break
+                    except SystemExit:
+                        if attempt == attempts:
+                            raise
+                        logger.warning(
+                            f"pip install of {git_repo}@{git_branch} failed "
+                            f"(attempt {attempt}/{attempts}), retrying in 10s"
+                        )
+                        time.sleep(10)
+            else:
+                run(f".venv/bin/pip install {install_flags} '{spec}'")
+            if git_branch:
+                # A successful pip exit does not prove the branch build is live; --workers
+                # exists only in the branch build, so fail fast if it is missing.
+                help_text = run(".venv/bin/couchbase-mcp-server --help", quiet=True)
+                if "--workers" not in help_text:
+                    raise RuntimeError(
+                        f"couchbase-mcp-server was installed from {git_repo}@{git_branch} "
+                        f"but --help shows no --workers flag -- the branch install did not "
+                        f"actually take effect (see _install_mcp_server_package). Refusing "
+                        f"to run the test against an unverified server binary."
+                    )
+
+    @mcp_servers
+    def build_mcp_driver_on_mcp_servers(
+        self,
+        worker_home: str,
+        version: str,
+        git_repo: Optional[str] = None,
+        git_branch: Optional[str] = None,
+    ):
+        python_bin = self._ensure_mcp_servers_python()
+        self._build_mcp_venv(worker_home, python_bin=python_bin)
+        self._install_mcp_server_package(worker_home, version, git_repo, git_branch)
+
+    @all_clients
+    def build_mcp_driver_on_clients(self, worker_home: str):
+        with cd(worker_home), cd("perf-mcp"):
+            run(f"echo {self.MCP_PYTHON_VERSION} > .python-version")
+        self._build_mcp_venv(worker_home, python_bin="python3")
+
+    @all_clients
+    def uninstall_mcp_driver_on_clients(self, worker_home: str):
+        logger.info("Removing perf-mcp driver from client host")
+        with cd(worker_home):
+            run("rm -rf perf-mcp", warn_only=True)
+
+    @master_client
+    def install_haproxy(self):
+        run(
+            "command -v haproxy >/dev/null 2>&1 || "
+            "(apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq haproxy)",
+            warn_only=True,
+        )
+
+    @master_client
+    def configure_haproxy(self, worker_home: str, backends: list[str], listen_port: int):
+        """(Re)configure HAProxy on the client host to front the given MCP-server backends.
+
+        Session-sticky load balancing via an HAProxy stick-table (perf-mcp's
+        http/lb/generate_haproxy_config.py). `haproxy -c` validates the generated config
+        before it is applied, so a bad backend list fails.
+        """
+        logger.info(f"Configuring HAProxy on client host: backends={backends}, port={listen_port}")
+        backend_args = " ".join(f"--backend {b}" for b in backends)
+        with cd(worker_home), cd("perf-mcp"):
+            run(
+                f"python3 http/lb/generate_haproxy_config.py "
+                f"--listen-port {listen_port} {backend_args} > /tmp/haproxy_mcp.cfg"
+            )
+            run("haproxy -c -f /tmp/haproxy_mcp.cfg")
+            run("cp /tmp/haproxy_mcp.cfg /etc/haproxy/haproxy.cfg")
+            run("systemctl restart haproxy")
+
+    @master_client
+    def stop_haproxy(self):
+        run("systemctl stop haproxy", warn_only=True)
+
+    @mcp_servers
+    def start_mcp_server(
+        self,
+        connection_string: str,
+        username: str,
+        password: str,
+        bucket: str,
+        tier: str,
+        oauth_enabled: bool,
+        worker_home: str,
+        workers: int = 1,
+        thread_pool_size: Optional[int] = None,
+        stateless_http: Optional[str] = None,
+        disable_structured_output: Optional[str] = None,
+        mix: str = "kv_only",
+        n_seed_docs: int = 10000,
+        log_level: str = "warning",
+    ):
+        logger.info(
+            f"Starting MCP server (perf/run.sh --role server, tier={tier}, "
+            f"workers={workers}, mix={mix}, n_seed_docs={n_seed_docs}, "
+            f"log_level={log_level})"
+        )
+        tuning_env = f"CB_MCP_WORKERS={workers} "
+        if thread_pool_size is not None:
+            tuning_env += f"CB_MCP_THREAD_POOL_SIZE={thread_pool_size} "
+        if stateless_http is not None:
+            tuning_env += f"CB_MCP_STATELESS_HTTP={stateless_http} "
+        if disable_structured_output is not None:
+            tuning_env += f"CB_MCP_DISABLE_STRUCTURED_OUTPUT={disable_structured_output} "
+        # Credentials go through shell_env so they stay out of the logged command.
+        with (
+            cd(worker_home),
+            cd("perf-mcp"),
+            shell_env(
+                CB_CONNECTION_STRING=connection_string, CB_USERNAME=username, CB_PASSWORD=password
+            ),
+        ):
+            run(
+                f"("
+                f'PATH="$(pwd)/.venv/bin:$PATH" '
+                f"CB_BUCKET={bucket} MCP_LAUNCH_MODE=pypi "
+                f"OAUTH_ENABLED={'true' if oauth_enabled else 'false'} "
+                # run.sh always creates the SQL++ index; --mix makes a missing
+                # index fatal for SQL++ mixes and records call_mix. Telemetry
+                # opt-out is run.sh's own default (MCP_SERVER_TELEMETRY=false).
+                f"N_SEED_DOCS={n_seed_docs} CB_MCP_LOG_LEVEL={log_level} "
+                f"{tuning_env}"
+                f"nohup ./run.sh --protocol http --role server --tier {tier} "
+                f"--mix {mix} &>server.log &"
+                f")",
+                pty=False,
+                # Only backgrounds a process. The SSH channel can fail to report
+                # closed, which would otherwise block the job indefinitely.
+                timeout=30,
+            )
+
+    @mcp_servers
+    def stop_mcp_server(self, worker_home: str):
+        logger.info("Stopping MCP server")
+        with cd(worker_home), cd("perf-mcp"):
+            run("kill -TERM $(cat results/latest/server.pid) 2>/dev/null", warn_only=True)
+
+    def run_mcp_stdio_workload(
+        self,
+        host: str,
+        connection_string: str,
+        username: str,
+        password: str,
+        bucket: str,
+        tier: str,
+        mix: str,
+        concurrency: int,
+        rps_levels: str,
+        step_duration: int,
+        worker_home: str,
+        no_seed: bool = True,
+        n_seed_docs: int = 10000,
+        log_level: str = "warning",
+    ):
+        """Run perf/run.sh --protocol stdio synchronously over SSH.
+
+        STDIO's driver spawns its own co-located MCP-server subprocess(es) directly.
+        """
+        logger.info(
+            f"Running MCP STDIO workload on {host}: mix={mix} concurrency={concurrency} tier={tier}"
+        )
+        with settings(host_string=host):
+            with (
+                cd(worker_home),
+                cd("perf-mcp"),
+                shell_env(
+                    CB_CONNECTION_STRING=connection_string,
+                    CB_USERNAME=username,
+                    CB_PASSWORD=password,
+                ),
+            ):
+                # Drop the previous run's link so a run.sh that dies before
+                # repointing it yields no results rather than stale ones.
+                run("rm -f results/latest", warn_only=True)
+                run(
+                    f'PATH="$(pwd)/.venv/bin:$PATH" '
+                    f"CB_BUCKET={bucket} "
+                    f"RPS_LEVELS='{rps_levels}' STEP_DURATION_SECONDS={step_duration} "
+                    f"N_SEED_DOCS={n_seed_docs} CB_MCP_LOG_LEVEL={log_level} "
+                    f"MCP_LAUNCH_MODE=pypi "
+                    f"./run.sh --protocol stdio --tier {tier} --mix {mix} "
+                    f"--concurrency {concurrency}{' --no-seed' if no_seed else ''} "
+                    f"> stdio.log 2>&1",
+                    # High concurrency on a small tier can OOM the whole cgroup (N subprocesses,
+                    # each ~25-30MB RSS, exceeding MemoryMax). systemd's default OOMPolicy=stop then
+                    # SIGTERMs the entire scope (run.sh exits 143), something sweep.py's own
+                    # exception handling can never catch since it's an external signal, not a Python
+                    # exception. warn_only lets access() still fetch whatever partial results exist.
+                    warn_only=True,
+                )
+
+    def get_mcp_result_files(
+        self, host: str, worker_home: str, local_path: str, run_id: Optional[str] = None
+    ):
+        """Fetch results back from `host`.
+
+        For HTTP, since Celery's queue round-robin means the test class can't know in advance which
+        one actually ran a given task. So it fetches from every client and whichever host(s) just
+        ran a workload will have a matching results.
+        """
+        logger.info(f"Collecting MCP result files from {host}")
+        if os.path.isfile(local_path.rstrip("/")):
+            os.remove(local_path.rstrip("/"))
+        os.makedirs(local_path, exist_ok=True)
+        results_dir = f"results/latest_{run_id}" if run_id else "results/latest"
+        try:
+            with settings(host_string=host):
+                with cd(worker_home), cd("perf-mcp"):
+                    for result_file in (
+                        "levels.jsonl",
+                        "k6_summary_native.json",
+                        "k6_stdout.log",
+                        "steps.jsonl",
+                        "run_config.json",
+                        "report.md",
+                    ):
+                        r = run(f"stat {results_dir}/{result_file}", quiet=True, warn_only=True)
+                        if not r.return_code:
+                            get(f"{results_dir}/{result_file}", local_path=local_path)
+                    if run_id:
+                        driver_logs = [f"mcp_http_{run_id}.log"]
+                    else:
+                        listed = run("ls -1 mcp_http_*.log", quiet=True, warn_only=True)
+                        driver_logs = str(listed).split() if listed.succeeded else []
+                    for log_file in (*driver_logs, "server.log", "stdio.log"):
+                        r = run(f"stat {log_file}", quiet=True, warn_only=True)
+                        if not r.return_code:
+                            get(log_file, local_path=local_path)
+        except NetworkError as e:
+            # The pooled connection sat idle through the sweep and can come back dead.
+            # Treat it like a client that never ran this target's task.
+            logger.warning(f"get_mcp_result_files: transport error fetching from {host}, "
+                            f"treating as no data from this host: {e}")

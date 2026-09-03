@@ -1297,6 +1297,62 @@ class MetricHelper:
 
         return self._metric(rate, metric_id=metric_id, title=title, chirality=1)
 
+    def _mcp_metric_id(self, name: str, label: str) -> str:
+        """Return a ShowFast id unique to this test config, MCP KPI and label."""
+        return f"{self.test_config.name}_mcp_{name}_{label}".replace(".", "")
+
+    def mcp_latency(self, label: str, latency_ms: float, percentile: int) -> Metric:
+        """Call latency percentile at the capacity rung."""
+        metric_id = self._mcp_metric_id(f"latency_{percentile}th", label)
+        title = f"{percentile}th percentile MCP call latency (ms), {self._title} - {label}"
+        return self._metric(round(latency_ms, 1), metric_id=metric_id, title=title, chirality=-1)
+
+    def mcp_success_rate(self, label: str, total: int, successful: int) -> Metric:
+        """Success over calls the driver actually issued (admitted); shed is separate."""
+        metric_id = self._mcp_metric_id("success_rate", label)
+
+        rate = round(successful / total * 100, 2) if total > 0 else 0
+
+        title = f"MCP Server Call Success Rate (%), {self._title} - {label}"
+
+        return self._metric(rate, metric_id=metric_id, title=title, chirality=1)
+
+    def mcp_shed_rate(self, label: str, shed: int, offered: int) -> Metric:
+        """Share of arrivals the driver could not issue (no free VU / backlog cap)."""
+        metric_id = self._mcp_metric_id("shed_rate", label)
+        rate = round(shed / offered * 100, 2) if offered > 0 else 0
+        title = f"MCP Driver Shed Rate (%), {self._title} - {label}"
+        return self._metric(rate, metric_id=metric_id, title=title, chirality=0)
+
+    def mcp_throughput(self, label: str, rps: float) -> Metric:
+        """Peak accepted rps over rungs the server did not fail on.
+
+        Elastic-pool labels (celastic): server capacity. Pinned labels (cN):
+        the closed-loop ceiling of N clients. Same id for both; the label
+        carries the meaning.
+        """
+        metric_id = self._mcp_metric_id("throughput", label)
+        title = f"MCP Server Peak Accepted Throughput (ops/sec), {self._title} - {label}"
+
+        return self._metric(round(rps, 1), metric_id=metric_id, title=title, chirality=1)
+
+    def mcp_rung(self, label: str, kind: str, rps: float) -> Metric:
+        """Which ladder rung (target rps) something happened at.
+
+        kind: 'capacity' (rung where peak accepted rps occurred) or 'breach'
+        (first unclean rung; 0 when the whole ladder stayed clean).
+        """
+        metric_id = self._mcp_metric_id(f"{kind}_rung", label)
+        title = f"MCP Server {kind.capitalize()} Rung (target rps), {self._title} - {label}"
+        chirality = 1 if kind == "capacity" else 0
+        return self._metric(round(rps, 1), metric_id=metric_id, title=title, chirality=chirality)
+
+    def mcp_instances_reported(self, label: str, reported: int, expected: int) -> Metric:
+        """How many of a scale level's instances produced data; < expected is a failed run."""
+        metric_id = self._mcp_metric_id("instances_reported", label)
+        title = f"MCP Server Instances Reported (of {expected}), {self._title} - {label}"
+        return self._metric(reported, metric_id=metric_id, title=title, chirality=1)
+
     def secondary_scan_latency(self, percentile: Number, title: str = None) -> Metric:
         metric_id = f"{self.test_config.name}_{percentile:g}th"
         if title is None:

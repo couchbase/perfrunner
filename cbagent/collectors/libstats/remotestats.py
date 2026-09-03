@@ -9,13 +9,17 @@ env.keepalive = 60
 env.timeout = 60
 
 
-def parallel_task(server_side=True, stellar_gateway=False):
+def parallel_task(server_side: bool = True, stellar_gateway=False, host_attr: str = None):
 
     @decorator
     def _parallel_task(task, *args, **kargs):
         self = args[0]
 
-        if server_side:
+        if host_attr:
+            # host_attr, if given, names an arbitrary attribute on the collector (e.g. "mcp_hosts")
+            # to pull the host list from instead of the server_side-vs-client-side binary choice
+            hosts = getattr(self, host_attr)
+        elif server_side:
             hosts = self.hosts
         elif stellar_gateway:
             hosts = self.stellar_gateways
@@ -30,12 +34,14 @@ def parallel_task(server_side=True, stellar_gateway=False):
 
 
 class RemoteStats:
-
-    def __init__(self, hosts, workers, user, password, interval=None, stellar_gateways=None):
+    def __init__(
+        self, hosts, workers, user, password, interval=None, stellar_gateways=None, mcp_hosts=None
+    ):
         self.hosts = hosts
         self.user = user
         self.password = password
         self.workers = workers
+        self.mcp_hosts = mcp_hosts or []
         self.interval = interval
         self.stellar_gateways = stellar_gateways
 

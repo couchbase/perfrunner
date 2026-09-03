@@ -42,6 +42,7 @@ from perfrunner.workloads.blackholepuller import (
 )
 from perfrunner.workloads.dcp import java_dcp_client, run_dcpdrain
 from perfrunner.workloads.jts import jts_run, jts_warmup
+from perfrunner.workloads.mcp import run_mcp_http_task
 from perfrunner.workloads.pillowfight import (
     pillowfight_data_load,
     pillowfight_workload,
@@ -388,6 +389,12 @@ def vectordb_bench_task(*args):
 @store_pid
 def aibench_task(*args):
     run_aibench_task(*args)
+
+
+@celery.task(bind=True)
+@store_pid
+def mcp_http_task(*args):
+    run_mcp_http_task(*args)
 
 
 @celery.task(bind=True)

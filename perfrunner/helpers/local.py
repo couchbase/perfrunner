@@ -139,11 +139,15 @@ def upload_directory(
     client.connect(dest_host, username=dest_user, password=dest_password)
     sftp = client.open_sftp()
 
-    # Create remote directory if it doesn't exist
-    try:
-        sftp.stat(dest_directory)
-    except FileNotFoundError:
-        sftp.mkdir(dest_directory)
+    # Create remote directory, and any missing parents, if it doesn't exist.
+    # sftp.mkdir() has no `mkdir -p` equivalent and fails if the parent is missing.
+    path = "/" if dest_directory.startswith("/") else ""
+    for part in dest_directory.strip("/").split("/"):
+        path = f"{path}{part}" if path.endswith("/") else f"{path}/{part}"
+        try:
+            sftp.stat(path)
+        except FileNotFoundError:
+            sftp.mkdir(path)
 
     # Walk through the local directory and upload all files
     for root, _, files in os.walk(directory):
@@ -164,6 +168,8 @@ def upload_directory(
             local_file_path = os.path.join(root, file)
             remote_file_path = os.path.join(remote_dir, file)
             sftp.put(local_file_path, remote_file_path)
+            # sftp.put() doesn't preserve the source file's mode, unlike scp/rsync, carry it over.
+            sftp.chmod(remote_file_path, os.stat(local_file_path).st_mode)
 
     sftp.close()
     client.close()
@@ -2404,6 +2410,61 @@ def copy_aibench_to_remote(hosts: list[str], user: str, password: str, worker_ho
     to_directory = os.path.join(worker_home, "ai_bench")
     for host in hosts:
         upload_directory("ai_bench", host, user, password, to_directory)
+
+
+def clone_mcp_driver(repo: str, branch: str, keep_if_exists: bool = True):
+    clone_git_repo(repo=repo, branch=branch, keep_if_exists=keep_if_exists, target_dir="perf-mcp")
+    # The clone is uploaded to remote hosts as-is, so keep the access token out of .git/config.
+    if os.path.isdir("perf-mcp/.git"):
+        local(f"git -C perf-mcp remote set-url origin {repo.removeprefix('@')}")
+
+
+def run_mcp(
+    options: str,
+    target_url: str,
+    cb_bucket: str,
+    rps_levels: str,
+    step_duration: int,
+    run_id: str,
+    oauth_enabled: bool = True,
+    prom_rw_url: Optional[str] = None,
+    prom_rw_job: Optional[str] = None,
+    n_seed_docs: int = 10000,
+):
+    """Invoke run.sh --role driver from inside a Celery task.
+
+    run_id must be unique per concurrently-running target (e.g. derived from the target host):
+    perfrunner's Scale dimension can dispatch several of these to the SAME [clients] host at once,
+    and without it they'd collide on run.sh's shared RUN_DIR/results-latest naming (same second,
+    mix/concurrency) and each other's output file.
+
+    prom_rw_url/prom_rw_job: when both are set, run.sh pushes k6's own native metrics live via k6's
+    built-in Prometheus remote-write output, tagged so they land in this test's cbmonitor2 snapshot.
+    """
+    env = {
+        "CB_BUCKET": cb_bucket,
+        "RPS_LEVELS": rps_levels,
+        "STEP_DURATION_SECONDS": str(step_duration),
+        "RUN_ID": run_id,
+        "OAUTH_ENABLED": "true" if oauth_enabled else "false",
+        # Driver key range; must equal what the server role seeded.
+        "N_SEED_DOCS": str(n_seed_docs),
+    }
+    if prom_rw_url and prom_rw_job:
+        env["K6_PROM_RW_URL"] = prom_rw_url
+        env["K6_PROM_RW_JOB"] = prom_rw_job
+    # Targets with no levels is reported as missing data, which fails the run at the end.
+    with lcd("../perf-mcp"), shell_env(**env), warn_only():
+        local(
+            f'PATH="$(pwd)/.venv/bin:$PATH" '
+            f"./run.sh {options} --target-url {target_url} > mcp_http_{run_id}.log 2>&1"
+        )
+
+
+def copy_mcp_driver_to_remote(hosts: list[str], user: str, password: str, worker_home: str):
+    to_directory = os.path.join(worker_home, "perf-mcp")
+    for host in hosts:
+        upload_directory("perf-mcp", host, user, password, to_directory)
 
 
 def cleanup_spring_data_files(spring_live_dir: str):

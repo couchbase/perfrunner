@@ -65,6 +65,23 @@ def syncgateway_servers(task, *args, **kwargs):
     return execute(parallel(task), *args, hosts=hosts, **kwargs)
 
 
+@decorator
+def mcp_servers(task, *args, **kwargs):
+    """Execute the decorated function on all remote MCP-server nodes, one host at a time.
+
+    Sequential on purpose: a git-branch install runs `pip install git+<repo>` per host, and
+    concurrent clones of the same repo can be rejected by the remote.
+    """
+    helper = args[0]
+
+    hosts = helper.cluster_spec.mcp_servers
+    results = {}
+    for host in hosts:
+        with settings(host_string=host):
+            results[host] = task(*args, **kwargs)
+    return results
+
+
 def servers_by_role(roles: list[str]):
     """Execute the decorated function on remote server nodes filtered by role."""
     @decorator

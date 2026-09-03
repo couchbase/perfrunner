@@ -1,0 +1,39 @@
+[test_case]
+test = perfrunner.tests.mcp.MCPStdioTest
+use_workers = 0
+
+[showfast]
+title = STDIO, Large tier (8vCPU/16GB), mixed
+component = mcp
+category = sizing
+sub_category = STDIO
+
+[cluster]
+mem_quota = 40960
+index_mem_quota = 10240
+initial_nodes = 2
+num_buckets = 1
+
+[bucket]
+replica_number = 0
+
+[secondary]
+indexer.settings.storage_mode = plasma
+
+[mcp_server]
+version = latest
+tier = large
+transport = stdio
+oauth_enabled = false
+
+[mcp_workload]
+mix = mixed
+concurrencies = 1 10 100
+rps_levels = 20 50 100 250 500
+time = 30
+
+[stats]
+use_prometheus_metrics = true
+# `ps -eo comm` truncates to 15 chars (Linux TASK_COMM_LEN), so PSStats'
+# grep-based PS_CMD needs the truncated name to actually match.
+mcp_processes = couchbase-mcp-s

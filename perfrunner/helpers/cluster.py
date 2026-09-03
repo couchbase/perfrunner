@@ -1255,6 +1255,43 @@ class DefaultClusterManager(ClusterManagerBase):
         for master in self.cluster_spec.masters:
             self.rest.enable_app_telemetry(master, settings)
 
+    def start_mcp_server(self):
+        if not self.cluster_spec.mcp_servers:
+            return
+
+        mcp_settings = self.test_config.mcp_server_settings
+        if mcp_settings.transport != "http":
+            # STDIO's driver spawns its own co-located MCP-server subprocess.
+            return
+        bucket = mcp_settings.bucket or (
+            self.test_config.buckets[0] if self.test_config.buckets else ""
+        )
+        username, password = self.cluster_spec.rest_credentials
+
+        logger.info(
+            f"Starting MCP server(s) on {self.cluster_spec.mcp_servers}, "
+            f"tier={mcp_settings.tier}, transport={mcp_settings.transport}, "
+            f"bucket={bucket}, workers={mcp_settings.workers}, "
+            f"disable_structured_output={mcp_settings.disable_structured_output}"
+        )
+        self.remote.start_mcp_server(
+            connection_string=f"couchbase://{self.master_node}",
+            username=username,
+            password=password,
+            bucket=bucket,
+            tier=mcp_settings.tier,
+            oauth_enabled=mcp_settings.oauth_enabled,
+            worker_home="/tmp/perfrunner",
+            workers=mcp_settings.workers,
+            thread_pool_size=mcp_settings.thread_pool_size,
+            stateless_http=mcp_settings.stateless_http,
+            disable_structured_output=mcp_settings.disable_structured_output,
+            # Server role seeds; it must know the mix (index creation) and the doc count.
+            mix=self.test_config.mcp_workload_settings.mix,
+            n_seed_docs=self.test_config.mcp_workload_settings.n_seed_docs,
+            log_level=mcp_settings.log_level,
+        )
+
 
 class CapellaClusterManager(ClusterManagerBase):
     def __init__(self, cluster_spec: ClusterSpec, test_config: TestConfig, verbose: bool = False):

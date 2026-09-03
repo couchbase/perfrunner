@@ -20,6 +20,8 @@ from perfrunner.helpers.local import (
     cao_generate_config,
     check_if_remote_branch_exists,
     clone_git_repo,
+    clone_mcp_driver,
+    copy_mcp_driver_to_remote,
     extract_any,
     extract_cb,
     generate_server_x509_cert,
@@ -935,6 +937,48 @@ class ClientUploader(CouchbaseInstaller):
         self.upload(package_name)
 
 
+class MCPServerInstaller:
+    """Deploys perf-mcp onto [mcp_servers] and [clients] hosts."""
+
+    WORKER_HOME = "/tmp/perfrunner"
+
+    def __init__(self, cluster_spec: ClusterSpec, test_config: TestConfig, options: Namespace):
+        self.remote = RemoteHelper(cluster_spec, options.verbose)
+        self.cluster_spec = cluster_spec
+        self.settings = test_config.mcp_server_settings
+
+    def install(self):
+        """Deploys perf-mcp onto [mcp_servers] hosts only."""
+        if not self.cluster_spec.mcp_servers:
+            logger.info("No [mcp_servers] hosts defined. Nothing to install.")
+            return
+
+        self.remote.clean_mcp_servers(worker_home=self.WORKER_HOME)
+        # Fresh clone per build; the test stage reuses it.
+        clone_mcp_driver(repo=self.settings.repo, branch=self.settings.branch, keep_if_exists=False)
+        user, password = self.cluster_spec.ssh_credentials
+        copy_mcp_driver_to_remote(
+            hosts=self.cluster_spec.mcp_servers,
+            user=user,
+            password=password,
+            worker_home=self.WORKER_HOME,
+        )
+        self.remote.build_mcp_driver_on_mcp_servers(
+            worker_home=self.WORKER_HOME,
+            version=self.settings.version,
+            git_repo=self.settings.package_git_repo,
+            git_branch=self.settings.package_git_branch,
+        )
+
+    def uninstall(self):
+        if not self.cluster_spec.mcp_servers:
+            return
+
+        self.remote.clean_mcp_servers(worker_home=self.WORKER_HOME)
+        self.remote.clean_mcp_clients()
+        self.remote.uninstall_mcp_driver_on_clients(worker_home=self.WORKER_HOME)
+
+
 class KafkaInstaller:
 
     def __init__(self, cluster_spec: ClusterSpec, options: Namespace):
@@ -1202,6 +1246,13 @@ def main():
     if args.cbl_url:
         cbl_installer = CBLInstaller(cluster_spec, args)
         cbl_installer.install()
+
+    if cluster_spec.mcp_servers:
+        mcp_installer = MCPServerInstaller(cluster_spec, test_config, args)
+        if args.uninstall:
+            mcp_installer.uninstall()
+        else:
+            mcp_installer.install()
 
 
 if __name__ == '__main__':

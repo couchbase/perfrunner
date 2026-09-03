@@ -238,6 +238,7 @@ class CouchbaseCollector(Collector):
         self.collections = settings.collections
         self.hostnames = settings.hostnames
         self.workers = settings.workers
+        self.mcp_servers = settings.mcp_servers
         self.n2n_enabled = settings.is_n2n
         # Initialise before get_nodes(): if that first request fails it falls back to
         # refresh_nodes_and_retry, which iterates self.nodes so the attribute must

@@ -187,6 +187,7 @@ def main():
     cm.enable_n2n_encryption()
     cm.set_indexer_systemd_mem_limits()
     cm.enable_app_telemetry()
+    cm.start_mcp_server()
 
 
 if __name__ == '__main__':

@@ -500,6 +500,26 @@ class ClusterSpec(Config):
         return servers
 
     @property
+    def mcp_clusters(self) -> Iterator:
+        for cluster_name, servers in self.config.items("mcp_servers"):
+            hosts = [s.split(":")[0] for s in servers.split()]
+            yield cluster_name, hosts
+
+    @property
+    def mcp_servers(self) -> list[str]:
+        servers = []
+        if self.config.has_section("mcp_servers"):
+            for _, cluster_servers in self.mcp_clusters:
+                for server in cluster_servers:
+                    servers.append(server)
+        return servers
+
+    @property
+    def mcp_master_node(self) -> str:
+        servers = self.mcp_servers
+        return servers[0] if servers else ""
+
+    @property
     def cbl_clients(self) -> list[str]:
         servers = []
         if self.config.has_section('cblites'):
@@ -1267,6 +1287,7 @@ class StatsSettings:
                         'memcached',
                         'sync_gateway']
     STELLAR_PROCESSES = []
+    MCP_PROCESSES = []
     TRACED_PROCESSES = []
 
     SECONDARY_STATSFILE = '/root/statsfile'
@@ -1288,6 +1309,7 @@ class StatsSettings:
             options.get('server_processes', '').split()
         self.stellar_processes = self.STELLAR_PROCESSES + \
             options.get('stellar_processes', '').split()
+        self.mcp_processes = self.MCP_PROCESSES + options.get("mcp_processes", "").split()
         self.traced_processes = self.TRACED_PROCESSES + \
             options.get('traced_processes', '').split()
         self.secondary_statsfile = options.get('secondary_statsfile',
@@ -4069,6 +4091,89 @@ class DCPDrainSettings(PhaseSettings):
         # (e.g., DCPStream.DCP, DCPStream.DCPDRAIN, DCPStream.ALL)
 
 
+class MCPServerSettings:
+    """[mcp_server] how the MCP server under test is deployed and connected."""
+
+    REPO = "@https://github.com/couchbaselabs/perf-mcp.git"
+    BRANCH = "main"
+    VERSION = "latest"       # pip version pin for `couchbase-mcp-server`, or "latest"
+    PACKAGE_GIT_REPO = None  # e.g. https://github.com/couchbase/mcp-server-couchbase.git
+    # When set, installs `couchbase-mcp-server` from this branch instead of PyPI (VERSION is
+    # then ignored), to test an unreleased server build.
+    PACKAGE_GIT_BRANCH = None
+    TIER = "medium"  # small | medium | large
+    TRANSPORT = "http"       # http | stdio
+    OAUTH_ENABLED = "false"
+    SCOPE = "_default"
+    COLLECTION = "_default"
+    PORT = 8000  # run.sh hardcodes SERVER_PORT=8000 for HTTP; not configurable
+    LB_ENABLED = "false"
+    LB_PORT = 8080
+    # CB_MCP_WORKERS, multi-process HTTP transport (>1 requires transport=http)
+    WORKERS = 1
+    # CB_MCP_THREAD_POOL_SIZE, unset leaves the server's own default (40)
+    THREAD_POOL_SIZE = None
+    # CB_MCP_STATELESS_HTTP, unset lets the server auto-decide from workers
+    STATELESS_HTTP = None
+    # CB_MCP_DISABLE_STRUCTURED_OUTPUT, unset leaves the server's own default (false)
+    DISABLE_STRUCTURED_OUTPUT = None
+    # CB_MCP_LOG_LEVEL for the server under test. INFO writes a line per tool call into the
+    # captured server.log, a real per-request cost in a sizing run, so default to warning.
+    LOG_LEVEL = "warning"
+
+    def __init__(self, options: dict):
+        self.repo = options.get("repo", self.REPO)
+        self.branch = options.get("branch", self.BRANCH)
+        self.version = options.get("version", self.VERSION)
+        self.package_git_repo = options.get("package_git_repo", self.PACKAGE_GIT_REPO)
+        self.package_git_branch = options.get("package_git_branch", self.PACKAGE_GIT_BRANCH)
+        self.tier = options.get("tier", self.TIER)
+        self.transport = options.get("transport", self.TRANSPORT)
+        self.oauth_enabled = bool(maybe_atoi(options.get("oauth_enabled", self.OAUTH_ENABLED)))
+        self.bucket = options.get("bucket")  # falls back to test_config.buckets[0] if unset
+        self.scope = options.get("scope", self.SCOPE)
+        self.collection = options.get("collection", self.COLLECTION)
+        self.port = int(options.get("port", self.PORT))
+        # For scale > 1: route through an HAProxy on the client host (sticky by
+        # Mcp-Session-Id) instead of one direct Celery task per backend.
+        self.lb_enabled = bool(maybe_atoi(options.get("lb_enabled", self.LB_ENABLED)))
+        self.lb_port = int(options.get("lb_port", self.LB_PORT))
+        self.workers = int(options.get("workers", self.WORKERS))
+        thread_pool_size = options.get("thread_pool_size", self.THREAD_POOL_SIZE)
+        self.thread_pool_size = int(thread_pool_size) if thread_pool_size else None
+        self.stateless_http = options.get("stateless_http", self.STATELESS_HTTP)
+        self.disable_structured_output = options.get(
+            "disable_structured_output", self.DISABLE_STRUCTURED_OUTPUT
+        )
+        self.log_level = options.get("log_level", self.LOG_LEVEL)
+
+    def __str__(self) -> str:
+        return str(self.__dict__)
+
+
+class MCPWorkloadSettings(PhaseSettings):
+    MIX = "kv_only"
+    DEFAULT_CONCURRENCIES = "1 10 100"
+    DEFAULT_SCALE_LEVELS = "1"
+
+    def __init__(self, options: dict):
+        super().__init__(options)
+        self.mix = options.get("mix", self.MIX)
+        # 'elastic' (stored as 0) = k6's elastic VU pool: a capacity run,
+        # unlike the pinned N-client rungs. HTTP only; stdio skips it.
+        self.concurrencies = [
+            0 if c == "elastic" else int(c)
+            for c in options.get("concurrencies", self.DEFAULT_CONCURRENCIES).split()
+        ]
+        self.scale_levels = [
+            int(s) for s in options.get("scale_levels", self.DEFAULT_SCALE_LEVELS).split()
+        ]
+        self.rps_levels = [int(x) for x in options.get("rps_levels", "50 200 500").split()]
+        # Seeded document count. Passed to BOTH the server role (which seeds) and the driver,
+        # and recorded in the run so collection size is never implicit.
+        self.n_seed_docs = int(options.get("n_seed_docs", 10000))
+
+
 class MagmaBenchmarkSettings:
 
     NUM_KVSTORES = 1
@@ -5393,6 +5498,16 @@ class TestConfig(Config):
         return SyncgatewaySettings(options)
 
     @property
+    def mcp_server_settings(self) -> MCPServerSettings:
+        options = self._get_options_as_dict("mcp_server")
+        return MCPServerSettings(options)
+
+    @property
+    def mcp_workload_settings(self) -> MCPWorkloadSettings:
+        options = self._get_options_as_dict("mcp_workload")
+        return MCPWorkloadSettings(options)
+
+    @property
     def vectordb_settings(self) -> VectorDBBenchSettings:
         options = self._get_options_as_dict("vectordb")
         return VectorDBBenchSettings(options)
@@ -5482,6 +5597,18 @@ class AIGatewayTargetSettings(TargetSettings):
         super().__init__(host, bucket, "", "", prefix, cloud)
         self.gateway_endpoint = endpoint
         self.api_key = api_key
+
+
+class MCPTargetSettings(TargetSettings):
+    """One [mcp_servers] host to drive HTTP load against.
+
+    `host` (-> self.node) is what MCPHttpTest's Scale dimension sweeps over
+    (cluster_spec.mcp_servers[:scale]), one Celery task per target.
+    """
+
+    def __init__(self, host: str, bucket: str, port: int):
+        super().__init__(host, bucket, "", "")
+        self.port = port
 
 
 class TargetIterator(Iterable):

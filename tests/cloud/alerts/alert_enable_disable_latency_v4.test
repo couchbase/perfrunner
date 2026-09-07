@@ -1,0 +1,28 @@
+[test_case]
+test = perfrunner.tests.alerts.AlertConfigApplyLatencyTest
+use_workers = 0
+
+[showfast]
+title = Alert Enable/Disable Save and Propagation Latency, org / project / cluster, target <= 750 ms, v4 API
+component = alertscloud
+category = save
+sub_category = {provider}
+
+[cluster]
+initial_nodes = 3
+num_buckets = 1
+enable_n2n_encryption = all
+show_cp_version = true
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[alerts]
+api = v4
+v4_extra_keys = 9
+save_change_types = disable
+samples = 100
+config_scopes = tenant,project,cluster
+apply_verify_interval = 0.1
+apply_verify_timeout = 10

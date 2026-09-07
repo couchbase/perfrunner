@@ -1,0 +1,28 @@
+[test_case]
+test = perfrunner.tests.alerts.AlertOverridesLatencyTest
+use_workers = 0
+
+[showfast]
+title = Alert Overrides Page Update Latency, frequency change, org / project / cluster, v2 API
+component = alertscloud
+category = save
+sub_category = {provider}
+
+[cluster]
+initial_nodes = 3
+num_buckets = 1
+enable_n2n_encryption = all
+show_cp_version = true
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[alerts]
+samples = 100
+config_scopes = tenant,project,cluster
+config_key = cpu_usage_high
+apply_verify_interval = 0.1
+apply_verify_timeout = 10
+overrides_per_page = 10
+overrides_seed_projects = 22

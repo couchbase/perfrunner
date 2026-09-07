@@ -1839,6 +1839,10 @@ class PhaseSettings:
 
     CAPELLA_ENDPOINT = ''
 
+    # ControlPlaneAPITest read loop.
+    CAPELLA_API_SAMPLES = 20
+    CAPELLA_API_INTERVAL = 30
+
     CONFLICT_RATIO = 0
 
     def __init__(self, options: dict):
@@ -2115,6 +2119,13 @@ class PhaseSettings:
         else:
             self.capella_endpoints = []
 
+        self.capella_api_samples = int(
+            options.get('capella_api_samples', self.CAPELLA_API_SAMPLES)
+        )
+        self.capella_api_interval = float(
+            options.get('capella_api_interval', self.CAPELLA_API_INTERVAL)
+        )
+
         # collection map placeholder
         self.collections = self.COLLECTION_MAP
 
@@ -2360,6 +2371,143 @@ class CapellaWebhookSettings:
             "webhook_success_denominator",
             self.SUCCESS_DENOMINATOR,
         )
+
+
+class CapellaAlertSettings:
+    """Alert Management perf test settings from the [alerts] section."""
+
+    SAMPLES = 100
+    APPLY_VERIFY_TIMEOUT = 10.0
+    APPLY_VERIFY_INTERVAL = 0.5
+    ALERT_API = "v2"
+    V4_RATE_PER_MIN = 100
+    V4_EXTRA_KEYS = 3
+    MUTE_DURATION_SECS = 300
+    CONCURRENCY_PLAN = "project,cluster"
+    CONCURRENCY_WAVES = 3
+    CONCURRENCY_MAX_RETRIES = 3
+    CONCURRENCY_WINDOW_SLA = 30.0
+    CONCURRENCY_EDIT_TYPES = "mute,frequency,threshold"
+    CONCURRENCY_SUCCESS_KPI = 100.0
+    CONCURRENCY_RETRY_RETRYABLE = "false"
+    CONCURRENCY_SPREAD_CLUSTERS = "false"
+    EFFECT_TIMEOUT = 60.0
+    EFFECT_POLL_INTERVAL = 5.0
+    CONFIG_SCOPE = "tenant"
+    CONFIG_SCOPES = ""
+    CONFIG_KEY = "cpu_usage_high"
+    SAVE_CHANGE_TYPES = "mute"
+    DP_TEST_PLAN = ""
+    SIM_WARMUP = 60.0
+    AVAILABILITY_CONCURRENCY = 1
+    OVERRIDES_PER_PAGE = 10
+    OVERRIDES_SEED_PROJECTS = 0
+    EFFECT_SLA = 60.0
+    EFFECT_SAMPLES = 1
+    EFFECT_LEVELS = "warning,critical"
+    EFFECT_WARNING_LOW = 80
+    EFFECT_WARNING_HIGH = 89
+    EFFECT_CRITICAL_LOW = 90
+    EFFECT_CRITICAL_HIGH = 98
+    EFFECT_HOLD = 300.0
+    EFFECT_SETTLE_TIMEOUT = 900.0
+    EFFECT_CLEAR_TIMEOUT = 600.0
+    EFFECT_CPU_INTERVAL = 10.0
+    EFFECT_SIM_CPU_WARNING = 86.0
+    EFFECT_SIM_CPU_CRITICAL = 94.0
+    EFFECT_SIM_WARMUP = 300.0
+
+    def __init__(self, options: dict):
+        self.samples = int(options.get("samples", self.SAMPLES))
+        self.alert_api = str(options.get("api", self.ALERT_API)).strip().lower()
+        self.v4_rate_per_min = int(options.get("v4_rate_per_min", self.V4_RATE_PER_MIN))
+        self.v4_extra_keys = int(options.get("v4_extra_keys", self.V4_EXTRA_KEYS))
+        self.apply_verify_timeout = float(
+            options.get("apply_verify_timeout", self.APPLY_VERIFY_TIMEOUT)
+        )
+        self.apply_verify_interval = float(
+            options.get("apply_verify_interval", self.APPLY_VERIFY_INTERVAL)
+        )
+        self.mute_duration_secs = int(
+            options.get("mute_duration_secs", self.MUTE_DURATION_SECS)
+        )
+        raw_plan = options.get("concurrency_plan", self.CONCURRENCY_PLAN)
+        self.concurrency_plan = [x.split(":")[0] for x in raw_plan.replace(" ", "").split(",") if x]
+        self.concurrency_waves = int(
+            options.get("concurrency_waves", self.CONCURRENCY_WAVES)
+        )
+        self.concurrency_max_retries = int(
+            options.get("concurrency_max_retries", self.CONCURRENCY_MAX_RETRIES)
+        )
+        self.concurrency_window_sla = float(
+            options.get("concurrency_window_sla", self.CONCURRENCY_WINDOW_SLA)
+        )
+        raw_types = options.get("concurrency_edit_types", self.CONCURRENCY_EDIT_TYPES)
+        self.concurrency_edit_types = [x for x in raw_types.replace(" ", "").split(",") if x]
+        self.concurrency_success_kpi = float(
+            options.get("concurrency_success_kpi", self.CONCURRENCY_SUCCESS_KPI)
+        )
+        self.concurrency_retry_retryable = str(
+            options.get("concurrency_retry_retryable", self.CONCURRENCY_RETRY_RETRYABLE)
+        ).strip().lower() in ("1", "true", "yes", "on")
+        self.concurrency_spread_clusters = str(
+            options.get("concurrency_spread_clusters", self.CONCURRENCY_SPREAD_CLUSTERS)
+        ).strip().lower() in ("1", "true", "yes", "on")
+        self.effect_timeout = float(options.get("effect_timeout", self.EFFECT_TIMEOUT))
+        self.effect_poll_interval = float(
+            options.get("effect_poll_interval", self.EFFECT_POLL_INTERVAL)
+        )
+        self.config_scope = options.get("config_scope", self.CONFIG_SCOPE)
+        raw_scopes = options.get("config_scopes", self.CONFIG_SCOPES)
+        self.config_scopes = [x for x in raw_scopes.replace(" ", "").split(",") if x]
+        self.config_key = options.get("config_key", self.CONFIG_KEY)
+        raw_types = options.get("save_change_types", self.SAVE_CHANGE_TYPES)
+        self.save_change_types = [x for x in raw_types.replace(" ", "").split(",") if x]
+        self.effect_sla = float(options.get("effect_sla", self.EFFECT_SLA))
+        self.effect_samples = int(options.get("effect_samples", self.EFFECT_SAMPLES))
+        raw_levels = options.get("effect_levels", self.EFFECT_LEVELS)
+        self.effect_levels = [x for x in raw_levels.replace(" ", "").split(",") if x]
+        self.effect_low = {
+            "warning": int(options.get("effect_warning_low", self.EFFECT_WARNING_LOW)),
+            "critical": int(options.get("effect_critical_low", self.EFFECT_CRITICAL_LOW)),
+        }
+        self.effect_high = {
+            "warning": int(options.get("effect_warning_high", self.EFFECT_WARNING_HIGH)),
+            "critical": int(
+                options.get("effect_critical_high", self.EFFECT_CRITICAL_HIGH)
+            ),
+        }
+        self.effect_hold = float(options.get("effect_hold", self.EFFECT_HOLD))
+        self.effect_settle_timeout = float(
+            options.get("effect_settle_timeout", self.EFFECT_SETTLE_TIMEOUT)
+        )
+        self.effect_clear_timeout = float(
+            options.get("effect_clear_timeout", self.EFFECT_CLEAR_TIMEOUT)
+        )
+        self.effect_cpu_interval = float(
+            options.get("effect_cpu_interval", self.EFFECT_CPU_INTERVAL)
+        )
+        self.effect_sim_cpu = {
+            "warning": float(options.get("effect_sim_cpu_warning",
+                                         self.EFFECT_SIM_CPU_WARNING)),
+            "critical": float(options.get("effect_sim_cpu_critical",
+                                          self.EFFECT_SIM_CPU_CRITICAL)),
+        }
+        self.effect_sim_warmup = float(
+            options.get("effect_sim_warmup", self.EFFECT_SIM_WARMUP)
+        )
+        self.sim_warmup = float(options.get("sim_warmup", self.SIM_WARMUP))
+        self.availability_concurrency = int(
+            options.get("availability_concurrency", self.AVAILABILITY_CONCURRENCY)
+        )
+        self.overrides_per_page = int(
+            options.get("overrides_per_page", self.OVERRIDES_PER_PAGE)
+        )
+        self.overrides_seed_projects = int(
+            options.get("overrides_seed_projects", self.OVERRIDES_SEED_PROJECTS)
+        )
+        self.test_plan = options.get("dp_test_plan", self.DP_TEST_PLAN)
+
 
 class LoadSettings(PhaseSettings):
 
@@ -5098,6 +5246,12 @@ class TestConfig(Config):
     def capella_webhook_settings(self) -> CapellaWebhookSettings:
         options = self._get_options_as_dict("access")
         return CapellaWebhookSettings(options)
+
+    @property
+    def capella_alert_settings(self) -> CapellaAlertSettings:
+        options = self._get_options_as_dict("alerts")
+        return CapellaAlertSettings(options)
+
 
 class TargetSettings:
 

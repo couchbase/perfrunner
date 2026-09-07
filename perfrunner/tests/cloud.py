@@ -118,16 +118,23 @@ class ControlPlaneAPITest(PerfTest):
         resp = capella_client.do_internal_request(url=url, method="GET")
         if resp.status_code not in (200, 204):
             logger.error(f"Failed to query endpoint {endpoint}: {resp.status_code}")
+        return resp
 
-    @with_stats
-    def run_queries(self, endpoint):
-        capella_client = CapellaAPIDedicated(
+    def _cp_api_client(self):
+        return CapellaAPIDedicated(
             self.cluster_spec.controlplane_settings["public_api_url"],
             None,
             None,
             "team-performance@couchbase.com",
             os.getenv("CBC_PWD"),
         )
+
+    def _log_query_sample(self, i: int, samples: int, latency: float, success: bool):
+        pass
+
+    @with_stats
+    def run_queries(self, endpoint):
+        capella_client = self._cp_api_client()
 
         url = (
             endpoint.replace("{}", capella_client.internal_url)
@@ -136,28 +143,38 @@ class ControlPlaneAPITest(PerfTest):
             .replace("{cluster_id}", self.cluster_spec.capella_cluster_ids[0])
         )
 
+        samples = self.test_config.access_settings.capella_api_samples
+        interval = self.test_config.access_settings.capella_api_interval
+        rate = 60 / interval if interval else 0
         latencies = []
 
-        logger.info(f"Querying endpoint {endpoint} for 2 requests/min for 10 minutes...")
+        logger.info(f"Querying endpoint {endpoint} for {rate:g} requests/min for "
+                    f"{samples * interval / 60:g} minutes...")
 
-        for i in range(20):
+        for i in range(samples):
             t0 = time.time()
-            self.query(endpoint, capella_client, url)
+            resp = self.query(endpoint, capella_client, url)
             latency = time.time() - t0
             latencies.append(latency)
-            time.sleep(30)
+            self._log_query_sample(i + 1, samples, latency, resp.status_code in (200, 204))
+            time.sleep(interval)
         return latencies
 
     def _report_kpi(self, latencies, endpoint):
         for percentile in [50, 95]:
             self.reporter.post(*self.metrics.api_latency(endpoint, latencies, percentile))
 
+    def endpoints(self) -> list[tuple[str, str]]:
+        return [
+            tuple(endpoint_spec.split(":", 1))
+            for endpoint_spec in self.test_config.access_settings.capella_endpoints
+        ]
+
     def run(self):
         self.load()
         self.wait_for_persistence()
         self.check_num_items()
 
-        for endpoint_spec in self.test_config.access_settings.capella_endpoints:
-            endpoint_name, endpoint = endpoint_spec.split(":", 1)
+        for endpoint_name, endpoint in self.endpoints():
             latencies = self.run_queries(endpoint)
             self.report_kpi(latencies, endpoint_name)

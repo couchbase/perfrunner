@@ -1,0 +1,37 @@
+[test_case]
+test = perfrunner.tests.alerts.AlertActiveReadLatencyTest
+
+[showfast]
+title = Alert Bell Read Latency, firing alerts, v4 API
+component = alertscloud
+category = read
+sub_category = {provider}
+
+[cluster]
+initial_nodes = 3
+num_buckets = 1
+enable_n2n_encryption = all
+show_cp_version = true
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[load]
+items = 100
+size = 1024
+workers = 1
+ssl_mode = capella
+
+[access]
+capella_api_samples = 60
+capella_api_interval = 30
+
+[alerts]
+api = v4
+v4_extra_keys = 0
+dp_test_plan = tests/cloud/alerts/dp-testplan-heavy.json
+sim_warmup = 180
+
+[stats]
+interval = 10

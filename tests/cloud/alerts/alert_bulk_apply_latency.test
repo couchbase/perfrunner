@@ -1,0 +1,26 @@
+[test_case]
+test = perfrunner.tests.alerts.AlertBulkApplyLatencyTest
+use_workers = 0
+
+[showfast]
+title = Alert Bulk Mute Save and Propagation Latency, all alerts, org / project / cluster, v2 API
+component = alertscloud
+category = save
+sub_category = {provider}
+
+[cluster]
+initial_nodes = 3
+num_buckets = 1
+enable_n2n_encryption = all
+show_cp_version = true
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[alerts]
+samples = 100
+config_scopes = tenant,project,cluster
+apply_verify_interval = 0.1
+apply_verify_timeout = 10
+mute_duration_secs = 300

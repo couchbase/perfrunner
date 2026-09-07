@@ -1,0 +1,34 @@
+[test_case]
+test = perfrunner.tests.alerts.AlertConfigAvailabilityTest
+
+[showfast]
+title = Alert Config Read Availability, 1000 reads, 100 concurrent, v4 API
+component = alertscloud
+category = availability
+sub_category = {provider}
+
+[cluster]
+initial_nodes = 3
+num_buckets = 1
+enable_n2n_encryption = all
+show_cp_version = true
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[load]
+items = 100
+size = 1024
+workers = 1
+ssl_mode = capella
+
+[alerts]
+api = v4
+v4_extra_keys = 13
+samples = 1000
+availability_concurrency = 100
+config_scopes = tenant,project,cluster
+
+[stats]
+interval = 10

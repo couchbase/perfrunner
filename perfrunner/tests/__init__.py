@@ -109,6 +109,34 @@ class PerfTest:
 
         self.fts_index_map = {}  # Workaround to avoid checking at runtime
 
+    def build_scenario_services(self):
+        from perfrunner.tests.scenario import ScenarioServices
+
+        return ScenarioServices.from_test(self)
+
+    def run_scenario(self):
+        if self.dynamic_infra:
+            logger.interrupt("Scenario tests do not support Kubernetes (dynamic infrastructure)")
+
+        from perfrunner.tests.scenario import (
+            ScenarioKPIManager,
+            ScenarioRunner,
+            ScenarioStatsManager,
+            build_plan,
+        )
+
+        plan, diagnostics = build_plan(self.test_config)
+        diagnostics.check()
+
+        # An instance copy, so the class dict is never written. The collectors are read each
+        # time a stats segment opens, so this is early enough.
+        self.COLLECTORS = {**self.COLLECTORS, **dict.fromkeys(plan.collectors, True)}
+
+        services = self.build_scenario_services()
+        kpi_manager = ScenarioKPIManager(services.metrics)
+        stats_manager = ScenarioStatsManager(services.metrics.stats, kpi_manager)
+        return ScenarioRunner(plan, services, stats_manager, kpi_manager).run()
+
     def init_metrics_and_collector_agent(self):
         if not self.use_prometheus:
             self.metrics = MetricHelper(self)

@@ -6,6 +6,7 @@ import re
 from collections.abc import Iterable, Iterator
 from configparser import ConfigParser, NoOptionError, NoSectionError
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from enum import Enum
 from functools import cached_property
 from itertools import chain, combinations, permutations
@@ -1036,6 +1037,7 @@ class TestCaseSettings:
     THRESHOLD = -10
 
     def __init__(self, options: dict):
+        options.pop('scenario', None)  # a scenario file reference, read by TestConfig.parse
         test = options.pop('test', None)
         self.test_module = '.'.join(test.split('.')[:-1])
         self.test_class = test.split('.')[-1]
@@ -1578,6 +1580,7 @@ class RebalanceSettings:
     FTS_PARTITIONS = "1"
     FTS_MAX_DCP_PARTITIONS = "0"
     ENABLE_KV_FBR = "true"  # Only works for CB 8.1+
+    ENABLE_CACHE_TRANSFER = "true"  # The server default
 
     def __init__(self, options: dict):
         nodes_after = options.get('nodes_after', '').split()
@@ -1597,6 +1600,9 @@ class RebalanceSettings:
         self.rebalance_config = options.get('rebalance_config', None)
         self.rebalance_timeout = int(options.get('rebalance_timeout', 0))
         self.enable_kv_fbr = maybe_atoi(options.get('enable_kv_fbr', self.ENABLE_KV_FBR))
+        self.enable_cache_transfer = maybe_atoi(
+            options.get("enable_cache_transfer", self.ENABLE_CACHE_TRANSFER)
+        )
         self.reb_out_one_by_one = maybe_atoi(options.get("reb_out_one_by_one", "false"))
         self.latency_reporting_windows = [
             # options: pre, during, post
@@ -1623,6 +1629,100 @@ class RebalanceSettings:
         # When adding a service to a new node, select one with this service
         # but not the service being moved.
         self.colocate_with = options.get("colocate_with", "empty")
+
+
+@dataclass
+class ScenarioSettings:
+    phases: list[str]
+    # Entries of `phases` or expanded steps to leave out. Set by `--override` only.
+    skip: list[str] = dataclass_field(default_factory=list)
+
+    @classmethod
+    def from_options(cls, options: dict) -> 'ScenarioSettings':
+        def parse_list(option_name: str) -> list[str]:
+            values = options.get(option_name, '').replace(',', ' ').split()
+            return [value.strip() for value in values if value.strip()]
+
+        return cls(phases=parse_list('phases'), skip=parse_list('skip'))
+
+
+@dataclass
+class ScenarioPhase:
+    name: str
+    type: str
+    options: dict[str, str]
+    procedure: Optional[str] = None
+    stats: bool = False
+    stats_label: Optional[str] = None
+    title: Optional[str] = None
+
+    @classmethod
+    def from_options(cls, name: str, options: dict) -> 'ScenarioPhase':
+        phase_type = options.pop("type", "").strip()
+        procedure = options.pop("procedure", None) or None
+        stats = bool(maybe_atoi(options.pop("stats", "false")))
+        stats_label = options.pop("stats_label", None) or None
+        title = options.pop("title", None) or None
+        return cls(
+            name=name,
+            type=phase_type,
+            options=options,
+            procedure=procedure,
+            stats=stats,
+            stats_label=stats_label,
+            title=title,
+        )
+
+
+@dataclass
+class ScenarioKPICollectionSettings:
+    reporters: list[str]
+
+    @classmethod
+    def from_options(cls, options: dict) -> 'ScenarioKPICollectionSettings':
+        reporters = options.get('reporters', '').replace(',', ' ').split()
+        return cls(reporters=[name.strip() for name in reporters if name.strip()])
+
+
+@dataclass
+class ScenarioKPISettings:
+    name: str
+    type: str
+    phases: list[str]
+    segments: list[str]
+    windows: list[str]
+    operations: list[str]
+    average: bool
+    # None when `statistics` is absent: the reporter then uses the percentiles of [access].
+    percentiles: Optional[list[float]]
+    category: Optional[str]
+    title: Optional[str]
+    options: dict[str, str]
+
+    @classmethod
+    def from_options(cls, name: str, options: dict[str, str]) -> 'ScenarioKPISettings':
+        def parse_list(option_name: str) -> list[str]:
+            values = options.get(option_name, '').replace(',', ' ').split()
+            return [value.strip() for value in values if value.strip()]
+
+        average, percentiles = True, None
+        if 'statistics' in options:
+            statistics = parse_list('statistics')
+            average = 'avg' in [statistic.lower() for statistic in statistics]
+            percentiles = [float(s) for s in statistics if s.lower() != 'avg']
+        return cls(
+            name=name,
+            type=options.get('type', '').strip(),
+            phases=parse_list('phases'),
+            segments=parse_list('segments'),
+            windows=[window.lower() for window in parse_list('windows')],
+            operations=[operation.lower() for operation in parse_list('operations')],
+            average=average,
+            percentiles=percentiles,
+            category=options.get('category', '').strip() or None,
+            title=options.get('title', '').strip() or None,
+            options=options,
+        )
 
 
 class UpgradeSettings(RebalanceSettings):
@@ -4739,6 +4839,58 @@ class MigrationSettings(RebalanceSettings):
 
 class TestConfig(Config):
 
+    # Sections defined by the test file or an override, not inherited from a scenario file.
+    # None until `parse` runs, which means every section counts as local.
+    local_sections: Optional[set[str]] = None
+
+    def parse(self, fname: str, override: Optional[list[str]] = None):
+        super().parse(fname)
+        if self.config.has_option('scenario', 'skip'):
+            logger.interrupt(f"{fname}: [scenario] skip can only be set with --override")
+        if override is not None:
+            self.override(override)
+        self.local_sections = set(self.config.sections())
+
+        if scenario_file := self.config.get('test_case', 'scenario', raw=True, fallback=None):
+            self._merge_scenario_file(scenario_file.strip())
+
+        if self.config.get('scenario', 'skip', raw=True, fallback='').strip():
+            if not self.config.has_section('stats'):
+                self.config.add_section('stats')
+            self.config.set('stats', 'post_to_sf', '0')
+            logger.warning("[scenario] skip is set: results will not be posted to ShowFast")
+
+    def _merge_scenario_file(self, path: str):
+        """Add the sections and options of a scenario file that the test config lacks."""
+        if not os.path.isfile(path):
+            logger.interrupt(f"Scenario file doesn't exist: {path}")
+        scenario = ConfigParser()
+        scenario.optionxform = str
+        scenario.read(path)
+
+        for section in scenario.sections():
+            if section not in ('scenario', 'scenario_kpis', 'test_case') and not section.startswith(
+                ('scenario:', 'kpi:')
+            ):
+                logger.interrupt(f"{path}: section [{section}] is not allowed in a scenario file")
+        extra = set(scenario.options('test_case')) - {'test'} if 'test_case' in scenario else set()
+        if extra:
+            logger.interrupt(f"{path}: [test_case] may only set 'test'")
+        if not scenario.has_option('test_case', 'test'):
+            logger.interrupt(f"{path}: [test_case] test is required")
+        if self.config.has_option('test_case', 'test'):
+            logger.interrupt(f"{self.fname}: [test_case] test is set by scenario file {path}")
+        if scenario.has_option('scenario', 'skip'):
+            logger.interrupt(f"{path}: [scenario] skip can only be set with --override")
+
+        for section in scenario.sections():
+            if not self.config.has_section(section):
+                self.config.add_section(section)
+            for option, value in scenario.items(section, raw=True):
+                if not self.config.has_option(section, option):
+                    self.config.set(section, option, value)
+        logger.info(f"Using scenario file {path}")
+
     def _configure_phase_settings(method):  # noqa: N805
         """Decorate phase settings properties to configure them."""
 
@@ -5053,6 +5205,35 @@ class TestConfig(Config):
     def rebalance_settings(self) -> RebalanceSettings:
         options = self._get_options_as_dict('rebalance')
         return RebalanceSettings(options)
+
+    def named_sections(self, prefix: str, base: Optional[str] = None) -> dict[str, dict[str, str]]:
+        """Return the options of each direct `[<prefix>:<name>]` section, keyed by name.
+
+        With `base`, each section's options are merged over the `[base]` section's. A name that
+        contains ':' is a child of another named section and is left out.
+        """
+        base_options = self._get_options_as_dict(base) if base else {}
+        sections = {}
+        for section in self.config.sections():
+            name = section.removeprefix(f"{prefix}:")
+            if name == section or ":" in name:
+                continue
+            sections[name] = {**base_options, **self._get_options_as_dict(section)}
+        return sections
+
+    @property
+    def scenario_settings(self) -> Optional[ScenarioSettings]:
+        options = self._get_options_as_dict('scenario')
+        if not options:
+            return None
+        return ScenarioSettings.from_options(options)
+
+    @property
+    def scenario_kpis_settings(self) -> Optional[ScenarioKPICollectionSettings]:
+        options = self._get_options_as_dict('scenario_kpis')
+        if not options:
+            return None
+        return ScenarioKPICollectionSettings.from_options(options)
 
     @property
     def upgrade_settings(self) -> UpgradeSettings:

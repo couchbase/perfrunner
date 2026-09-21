@@ -1,0 +1,46 @@
+[test_case]
+scenario = scenarios/debug/latency.scenario
+
+[showfast]
+title = Scenario Debug Test
+component = reb
+category = kv
+
+[cluster]
+mem_quota = 9250
+initial_nodes = 4
+num_buckets = 1
+num_vbuckets = 128
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[load]
+items = 100000
+size = 1024
+workers = 20
+key_fmtr = hex
+doc_gen = incompressible
+
+[access]
+creates = 0
+reads = 50
+updates = 50
+deletes = 0
+items = 100000
+workers = 20
+latency_percentiles = 50,99,99.9
+
+[access:bg_1.5k]
+throughput = 1500
+
+[access:bg_2k]
+throughput = 2000
+time = 60
+
+[rebalance:down_to_3]
+nodes_after = 3
+
+[rebalance:up_to_4]
+nodes_after = 4

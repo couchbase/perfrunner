@@ -1,0 +1,76 @@
+[test_case]
+test = perfrunner.tests.scenario.ScenarioDebugTest
+
+[scenario]
+phases =
+  load, scale_down_3_a,
+  start_1500, scale_up_4, stop_1500_a,
+  switch_2k,
+  switch_1500, scale_down_3_b, stop_1500_b
+
+[scenario:load]
+type = procedure
+procedure = load_and_verify
+stats = false
+
+[scenario:scale_down_3_a]
+type = rebalance
+rebalance = down_to_3
+stats = false
+
+[scenario:start_1500]
+type = access_bg
+workload = bg_1.5k
+time = 60
+stats = true
+stats_label = bg_1500_scale_up
+
+[scenario:scale_up_4]
+type = rebalance
+rebalance = up_to_4
+stats = true
+stats_label = bg_1500_scale_up
+
+[scenario:stop_1500_a]
+type = stop_workload
+time = 60
+stats = true
+stats_label = bg_1500_scale_up
+
+[scenario:switch_2k]
+type = access
+workload = bg_2k
+stats = true
+stats_label = bg_2k
+
+[scenario:switch_1500]
+type = access_bg
+workload = bg_1.5k
+time = 60
+stats = true
+stats_label = bg_1500_scale_down
+
+[scenario:scale_down_3_b]
+type = rebalance
+rebalance = down_to_3
+stats = true
+stats_label = bg_1500_scale_down
+
+[scenario:stop_1500_b]
+type = stop_workload
+time = 60
+stats = true
+stats_label = bg_1500_scale_down
+
+[scenario_kpis]
+reporters = rebalance_time, kv_latency
+
+[kpi:rebalance_time]
+type = rebalance_time
+phases = scale_up_4, scale_down_3_b
+
+[kpi:kv_latency]
+type = kv_latency
+segments = bg_1500_scale_up, bg_2k, bg_1500_scale_down
+windows = before,during,after
+operations = get,set,durable_set

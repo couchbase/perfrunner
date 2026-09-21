@@ -6,7 +6,7 @@ import os
 import re
 import statistics
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
 from typing import (
@@ -47,6 +47,30 @@ Metric = tuple[
     list[str],  # Snapshots
     dict[str, str],  # Metric info
 ]
+
+KPI_KEY_PART = re.compile(r"[A-Za-z0-9_-]+")
+
+
+@dataclass(frozen=True)
+class KPI:
+    """A KPI, without identity: `kpi_metric_info` builds its id and title.
+
+    `key` parts name the KPI inside its scope; the first is the family (`kv_latency`, ...).
+    `info` holds extra ShowFast fields (statGroup, operation, percentile, window, orderBy, ...).
+    `scope_title` names what the KPI covers, e.g. a time window, in place of the scope's title.
+    """
+
+    key: tuple[str, ...]
+    value: Number
+    title: str
+    chirality: int = 0
+    info: dict = field(default_factory=dict)
+    scope_title: str = ""
+
+    def __post_init__(self):
+        if not self.key or not all(KPI_KEY_PART.fullmatch(part) for part in self.key):
+            raise ValueError(f"Invalid KPI key {self.key!r}: parts must match [A-Za-z0-9_-]+")
+
 
 DailyMetric = tuple[
     str,  # Metric
@@ -180,6 +204,7 @@ class TimeseriesWindow:
     start_ts_ms: float = -1.0
     end_ts_ms: float = float("inf")
     label: str = ""
+    title: str = ""
 
     def apply(self, timeseries: np.ndarray) -> np.ndarray:
         timestamps = timeseries[:, 0]
@@ -211,12 +236,14 @@ class MetricHelper:
         else:
             self.store = PerfStore(CBMONITOR_HOST)
 
-    @property
-    def _title(self) -> str:
-        title = self.test_config.showfast.title
+    def _format_title(self, title: str) -> str:
         if self.cluster_spec.capella_infrastructure:
             return title.format(provider=self.cluster_spec.capella_backend.upper())
         return title
+
+    @property
+    def _title(self) -> str:
+        return self._format_title(self.test_config.showfast.title)
 
     @property
     def _order_by(self) -> str:
@@ -285,6 +312,32 @@ class MetricHelper:
         if extra:
             metric_info.update(extra)
         return value, self._snapshots, metric_info
+
+    def kpi_metric_info(
+        self,
+        kpi: KPI,
+        scope_label: Optional[str],
+        scope_title: Optional[str] = None,
+        test_title: Optional[str] = None,
+    ) -> dict:
+        """Build the ShowFast metric info of a KPI; the only place KPI ids are made.
+
+        The title is `{KPI}, {scope}, {test}`. The scope is the KPI's own, else the scope's title,
+        else its label. The test is `test_title`, else `[showfast] title`.
+        """
+        scope = [scope_label] if scope_label else []
+        title_parts = [
+            kpi.title,
+            kpi.scope_title or scope_title or scope_label,
+            self._format_title(test_title) if test_title else self._title,
+        ]
+        metric_info = self._metric_info(
+            "_".join([self.test_config.name, *scope, *kpi.key]),
+            ", ".join(filter(None, title_parts)),
+            chirality=kpi.chirality,
+        )
+        metric_info.update(kpi.info)
+        return metric_info
 
     @property
     def _jts_settings(self):
@@ -723,6 +776,12 @@ class MetricHelper:
 
         If no cluster_idx is specified, use the first cluster (the default).
         """
+        overall_throughput, stat_group_throughputs = self._avg_ops_values(buckets, cluster_idx)
+        return self._construct_ops_metrics(
+            "Average Throughput (ops/sec)", overall_throughput, stat_group_throughputs, cluster_idx
+        )
+
+    def _avg_ops_values(self, buckets: list[str], cluster_idx: int) -> tuple[Number, dict]:
         overall_throughput = self._avg_ops(buckets=buckets, cluster_idx=cluster_idx)
         stat_group_throughputs = {
             stat_group: self._avg_ops(buckets=buckets,
@@ -732,10 +791,33 @@ class MetricHelper:
                                       metric='kv_collection_ops')
             for stat_group in self.test_config.collection.collection_stat_groups
         }
-        return self._construct_ops_metrics('Average Throughput (ops/sec)',
-                                           overall_throughput,
-                                           stat_group_throughputs,
-                                           cluster_idx)
+        return overall_throughput, stat_group_throughputs
+
+    def avg_ops_kpis(self, buckets: list[str] = [], cluster_idx: int = 0) -> list[KPI]:
+        overall, stat_group_throughputs = self._avg_ops_values(buckets, cluster_idx)
+        suffix = f"cluster{cluster_idx + 1}" if len(self.test.cbmonitor_clusters) > 1 else None
+        title_suffix = f" (cluster {cluster_idx + 1})" if suffix else ""
+        chirality = 1 if stat_group_throughputs else 0
+        title = "Avg Throughput (ops/sec)"
+        kpis = [
+            KPI(
+                tuple(filter(None, ["avg_ops", suffix])),
+                overall,
+                title + title_suffix,
+                chirality,
+            )
+        ]
+        for stat_group, throughput in stat_group_throughputs.items():
+            kpis.append(
+                KPI(
+                    tuple(filter(None, ["avg_ops", stat_group, suffix])),
+                    throughput,
+                    f"{title} per collection ({stat_group}){title_suffix}",
+                    1,
+                    {"statGroup": stat_group},
+                )
+            )
+        return kpis
 
     def max_ops(
         self, buckets: list[str] = [], cluster_idx: int = 0, percentiles: Iterable[Number] = [90]
@@ -753,41 +835,80 @@ class MetricHelper:
         If no cluster_idx is specified, use the first cluster (the default).
         """
         metrics = []
-        stat_groups = self.test_config.collection.collection_stat_groups or ['']
-        for stat_group in stat_groups:
-            for percentile in percentiles:
-                logger.info(f'percentile is: {percentile}')
-                overall_throughput = self._max_ops(buckets=buckets,
-                                                   cluster_idx=cluster_idx,
-                                                   percentile=percentile)
-                logger.info(f'overall throughput is: {overall_throughput}')
-                stat_group_throughput = self._max_ops(buckets=buckets,
-                                                      cluster_idx=cluster_idx,
-                                                      collector='metrics_rest_api_collection_throughput',
-                                                      stat_group=stat_group,
-                                                      metric='kv_collection_ops',
-                                                      percentile=percentile)
-                logger.info(f'stat group throughput is: {stat_group_throughput}')
-                extra_ = '_' + stat_group if stat_group != '' else ''
-                metric_id = f"{self.test_config.name}_{extra_}_{percentile:g}th"
-                metric_id = metric_id.replace('.', '')
+        values = self._max_ops_values(buckets, cluster_idx, percentiles)
+        for stat_group, percentile, value in values:
+            extra_ = "_" + stat_group if stat_group != "" else ""
+            metric_id = f"{self.test_config.name}_{extra_}_{percentile:g}th"
+            metric_id = metric_id.replace(".", "")
 
-                title_prefix = f'{percentile:g}th percentile {extra_}'
+            title_prefix = f"{percentile:g}th percentile {extra_}"
 
-                if len(self.test.cbmonitor_clusters) > 1:
-                    metric_id = f'{metric_id}_cluster{cluster_idx + 1}'
-                    title_prefix = f'{title_prefix} (cluster {cluster_idx + 1})'
+            if len(self.test.cbmonitor_clusters) > 1:
+                metric_id = f"{metric_id}_cluster{cluster_idx + 1}"
+                title_prefix = f"{title_prefix} (cluster {cluster_idx + 1})"
 
-                title = f'{title_prefix} {self._title}'
+            title = f"{title_prefix} {self._title}"
 
-                metric_info = self._metric_info(metric_id, title, chirality=-1,
-                                                stat_group=stat_group)
-                metric_info.update({'percentile': percentile})
+            metric_info = self._metric_info(metric_id, title, chirality=-1, stat_group=stat_group)
+            metric_info.update({"percentile": percentile})
 
-                metrics.append((overall_throughput if stat_group == '' else stat_group_throughput,
-                                self._snapshots, metric_info))
+            metrics.append((value, self._snapshots, metric_info))
 
         return metrics
+
+    def _max_ops_values(
+        self, buckets: list[str], cluster_idx: int, percentiles: Iterable[Number]
+    ) -> list[tuple[str, Number, Number]]:
+        """Return (stat group, percentile, value); the stat group is '' for the overall value."""
+        values = []
+        for stat_group in self.test_config.collection.collection_stat_groups or [""]:
+            for percentile in percentiles:
+                logger.info(f"percentile is: {percentile}")
+                if stat_group == "":
+                    value = self._max_ops(
+                        buckets=buckets, cluster_idx=cluster_idx, percentile=percentile
+                    )
+                else:
+                    value = self._max_ops(
+                        buckets=buckets,
+                        cluster_idx=cluster_idx,
+                        collector="metrics_rest_api_collection_throughput",
+                        stat_group=stat_group,
+                        metric="kv_collection_ops",
+                        percentile=percentile,
+                    )
+                logger.info(f"throughput is: {value}")
+                values.append((stat_group, percentile, value))
+        return values
+
+    def max_ops_kpis(
+        self, buckets: list[str] = [], cluster_idx: int = 0, percentiles: Iterable[Number] = [90]
+    ) -> list[KPI]:
+        multi_cluster = len(self.test.cbmonitor_clusters) > 1
+        kpis = []
+        values = self._max_ops_values(buckets, cluster_idx, percentiles)
+        for stat_group, percentile, value in values:
+            key = [
+                "max_ops",
+                stat_group or None,
+                f"{percentile:g}th".replace(".", ""),
+                f"cluster{cluster_idx + 1}" if multi_cluster else None,
+            ]
+            title = f"{percentile:g}th percentile Throughput (ops/sec)"
+            if stat_group:
+                title += f" ({stat_group})"
+            if multi_cluster:
+                title += f" (cluster {cluster_idx + 1})"
+            kpis.append(
+                KPI(
+                    tuple(filter(None, key)),
+                    value,
+                    title,
+                    -1,
+                    {"statGroup": stat_group, "percentile": percentile},
+                )
+            )
+        return kpis
 
     def _read_values(
         self,
@@ -1369,39 +1490,108 @@ class MetricHelper:
 
         return window_stats
 
-    def avg_kv_latency(
+    def _kv_latency_points(
         self,
         operation: str,
-        collector: str = "spring_latency",
-        cluster_idx: int = 0,
-        windows: Optional[list[TimeseriesWindow]] = None,
-    ) -> list[Metric]:
+        collector: str,
+        cluster_idx: int,
+        windows: Optional[list[TimeseriesWindow]],
+        percentiles: Optional[list[Number]] = None,
+    ) -> list[tuple[str, TimeseriesWindow, Number, str, str, dict]]:
+        """Compute latencies as (stat group, window, value, id label, title label, extra info).
+
+        Averages when `percentiles` is None, else one point per percentile.
+        """
         windows = windows or [TimeseriesWindow()]
-        metrics = []
         stat_groups = self.test_config.collection.collection_stat_groups or [""]
 
         def calc_avg(w_timings: np.ndarray[float]) -> float:
             avg = self._mean(w_timings[:, 1])
             return round(avg) if avg > 100 else round(avg, 2)
 
+        points = []
         for stat_group in stat_groups:
-            window_latencies = self._calculate_timeseries_stats(
-                calc_avg, operation, collector, windows, stat_group, cluster_idx
+            window_stats = self._calculate_timeseries_stats(
+                calc_avg if percentiles is None else calc_percentiles_fn(percentiles),
+                operation,
+                collector,
+                windows,
+                stat_group,
+                cluster_idx,
             )
-            for window, latency in window_latencies:
-                metrics.append(
-                    self._build_kv_latency_metric(
-                        latency,
-                        operation,
-                        stat_group,
-                        window,
-                        cluster_idx,
-                        id_label="avg",
-                        title_label="Average",
+            for window, stat in window_stats:
+                if percentiles is None:
+                    points.append((stat_group, window, stat, "avg", "Average", {}))
+                    continue
+                for percentile, latency in zip(percentiles, stat):
+                    points.append(
+                        (
+                            stat_group,
+                            window,
+                            latency,
+                            f"{percentile:g}th",
+                            f"{percentile:g}th percentile",
+                            {"percentile": percentile},
+                        )
                     )
-                )
+        return points
 
-        return metrics
+    def _kv_latency_kpis(self, operation, cluster_idx, points) -> list[KPI]:
+        multi_cluster = len(self.test.cbmonitor_clusters) > 1
+        kpis = []
+        for stat_group, window, latency, id_label, title_label, extra_info in points:
+            key = [
+                "kv_latency",
+                operation,
+                stat_group or None,
+                id_label.replace(".", ""),
+                *(window.label.split(":") if window.label else []),
+                f"cluster{cluster_idx + 1}" if multi_cluster else None,
+            ]
+            title_parts = [
+                title_label,
+                operation.upper(),
+                "latency (ms)",
+                f"({stat_group})" if stat_group else None,
+                f"(cluster {cluster_idx + 1})" if multi_cluster else None,
+            ]
+            info = {"operation": operation, "statGroup": stat_group, **extra_info}
+            if window.label:
+                info["window"] = window.label
+            kpis.append(
+                KPI(
+                    key=tuple(filter(None, key)),
+                    value=latency,
+                    title=" ".join(filter(None, title_parts)),
+                    chirality=-1,
+                    info=info,
+                    scope_title=window.title,
+                )
+            )
+        return kpis
+
+    def avg_kv_latency_kpis(
+        self,
+        operation: str,
+        collector: str = "spring_latency",
+        cluster_idx: int = 0,
+        windows: Optional[list[TimeseriesWindow]] = None,
+    ) -> list[KPI]:
+        points = self._kv_latency_points(operation, collector, cluster_idx, windows)
+        return self._kv_latency_kpis(operation, cluster_idx, points)
+
+    def percentile_kv_latency_kpis(
+        self,
+        operation: str,
+        percentiles: Optional[Iterable[Number]] = None,
+        collector: str = "spring_latency",
+        cluster_idx: int = 0,
+        windows: Optional[list[TimeseriesWindow]] = None,
+    ) -> list[KPI]:
+        points = self._kv_latency_points(
+            operation, collector, cluster_idx, windows, list(percentiles or [99.9])
+        )
+        return self._kv_latency_kpis(operation, cluster_idx, points)
 
     def percentile_kv_latency(
         self,
@@ -1411,36 +1601,16 @@ class MetricHelper:
         cluster_idx: int = 0,
         windows: Optional[list[TimeseriesWindow]] = None,
     ) -> list[Metric]:
-        percentiles = list(percentiles or [99.9])
-        windows = windows or [TimeseriesWindow()]
-        metrics = []
-        stat_groups = self.test_config.collection.collection_stat_groups or [""]
-
-        for stat_group in stat_groups:
-            window_latencies = self._calculate_timeseries_stats(
-                calc_percentiles_fn(percentiles),
-                operation,
-                collector,
-                windows,
-                stat_group,
-                cluster_idx,
+        return [
+            self._build_kv_latency_metric(
+                latency, operation, stat_group, window, cluster_idx, id_label, title_label, extra
             )
-            for window, latencies in window_latencies:
-                for percentile, latency in zip(percentiles, latencies):
-                    metrics.append(
-                        self._build_kv_latency_metric(
-                            latency,
-                            operation,
-                            stat_group,
-                            window,
-                            cluster_idx,
-                            id_label=f"{percentile:g}th",
-                            title_label=f"{percentile:g}th percentile",
-                            extra_info={"percentile": percentile},
-                        )
-                    )
-
-        return metrics
+            for stat_group, window, latency, id_label, title_label, extra in (
+                self._kv_latency_points(
+                    operation, collector, cluster_idx, windows, list(percentiles or [99.9])
+                )
+            )
+        ]
 
     def observe_latency(self, percentile: Number) -> Metric:
         metric_id = f"{self.test_config.name}_{percentile:g}th"
@@ -2510,6 +2680,16 @@ class MetricHelper:
         metric = self.elapsed_time(rebalance_time)
         metric[-1]["orderBy"] = self.rebalance_order_by + self._order_by
         return metric
+
+    def rebalance_time_kpi(self, rebalance_time: float) -> KPI:
+        # On Capella the timed step is the whole scaling operation, provisioning included.
+        what = "Scaling" if self.cluster_spec.capella_infrastructure else "Rebalance"
+        return KPI(
+            key=("rebalance_time",),
+            value=s2m(rebalance_time),
+            title=f"{what} time (min)",
+            chirality=-1,
+        )
 
     def failover_time(self, delta: float) -> Metric:
         return self._metric(delta, chirality=-1)

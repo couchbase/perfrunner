@@ -1,0 +1,40 @@
+[test_case]
+scenario = scenarios/debug/throughput.scenario
+
+[showfast]
+title = Scenario Debug Test
+component = reb
+category = kv
+
+[cluster]
+mem_quota = 9250
+initial_nodes = 4
+num_buckets = 1
+num_vbuckets = 128
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[load]
+items = 100000
+size = 1024
+workers = 20
+key_fmtr = hex
+doc_gen = incompressible
+
+[access]
+creates = 0
+reads = 50
+updates = 50
+deletes = 0
+items = 100000
+workers = 40
+time = 60
+throughput_percentiles = 50,80,90,99
+
+[rebalance:down_to_3]
+nodes_after = 3
+
+[rebalance:up_to_4]
+nodes_after = 4

@@ -1,0 +1,60 @@
+[test_case]
+test = perfrunner.tests.scenario.ScenarioDebugTest
+
+[scenario]
+phases =
+  load, scale_down_3_a,
+  max_ops_before_scale_up,
+  wait_for_persistence,
+  scale_up_4,
+  max_ops_after_scale_up,
+  wait_for_persistence,
+  scale_down_3_b,
+  max_ops_after_scale_down,
+
+[scenario:load]
+type = procedure
+procedure = load_and_verify
+stats = false
+
+[scenario:scale_down_3_a]
+type = rebalance
+rebalance = down_to_3
+stats = false
+
+[scenario:max_ops_before_scale_up]
+type = access
+stats = true
+
+[scenario:wait_for_persistence]
+type = wait_for_persistence
+
+[scenario:scale_up_4]
+type = rebalance
+rebalance = up_to_4
+stats = true
+
+[scenario:max_ops_after_scale_up]
+type = access
+stats = true
+
+[scenario:scale_down_3_b]
+type = rebalance
+rebalance = down_to_3
+stats = true
+stats_label = scale_down_3
+
+[scenario:max_ops_after_scale_down]
+type = access
+stats = true
+
+[scenario_kpis]
+reporters = rebalance_time, kv_throughput
+
+[kpi:rebalance_time]
+type = rebalance_time
+phases = scale_up_4, scale_down_3_b
+
+[kpi:kv_throughput]
+type = kv_throughput
+segments = max_ops_before_scale_up, max_ops_after_scale_up, max_ops_after_scale_down

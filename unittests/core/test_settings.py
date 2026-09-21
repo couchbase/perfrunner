@@ -1,9 +1,12 @@
 """Settings parsing, plus the corpus validators over every .test config and cluster spec."""
 
 import glob
+import os
+import shutil
 import tempfile
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import Mock
 
 from perfrunner.settings import CBProduct, ClusterSpec, TestConfig
 
@@ -23,6 +26,15 @@ class SettingsTest(TestCase):
         test_config.config.add_section("rebalance")
         test_config.config.set("rebalance", "enable_kv_fbr", "false")
         self.assertIs(test_config.rebalance_settings.enable_kv_fbr, False)
+
+    def test_rebalance_enable_cache_transfer(self):
+        test_config = TestConfig()
+        test_config.parse("tests/query_lat_20M_basic.test")
+        self.assertIs(test_config.rebalance_settings.enable_cache_transfer, True)
+
+        test_config.config.add_section("rebalance")
+        test_config.config.set("rebalance", "enable_cache_transfer", "false")
+        self.assertIs(test_config.rebalance_settings.enable_cache_transfer, False)
 
     def test_cluster_specs(self):
         for file_name in glob.glob("clusters/*.spec") + glob.glob(
@@ -418,3 +430,293 @@ cluster1 =
             offenders, [], "columnar cluster listed first; the datasource cluster must be"
         )
         self.assertTrue(checked, "No multi-cluster columnar specs left; this test is now vacuous")
+
+
+class ScenarioConfigTest(TestCase):
+    def test_scenario_colon_sections(self):
+        config_data = """
+[cluster]
+initial_nodes = 12
+
+[access]
+creates = 0
+reads = 80
+updates = 20
+deletes = 0
+items = 750000000
+workers = 96
+
+[access:bg_8k]
+throughput = 8000
+
+[access:bg_16k]
+throughput = 16000
+time = 3600
+
+[rebalance]
+rebalance_timeout = 100
+
+[rebalance:down_to_3]
+nodes_after = 3
+rebalance_timeout = 18000
+
+[rebalance:up_to_6:sub]
+nodes_after = 7
+
+[rebalance:up_to_6]
+nodes_after = 6
+rebalance_timeout = 18000
+
+[scenario]
+phases =
+  setup, start_8k, scale_up_6, switch_16k
+
+[scenario:setup]
+type = noop
+
+[scenario:start_8k]
+type = access_bg
+workload = bg_8k
+stats = true
+stats_label = bg_8k_scale_up
+
+[scenario:scale_up_6]
+type = rebalance
+rebalance = up_to_6
+stats = true
+stats_label = bg_8k_scale_up
+
+[scenario:switch_16k]
+type = access
+workload = bg_16k
+stats = true
+stats_label = bg_16k
+
+[scenario_kpis]
+reporters = rebalance_time, kv_latency
+
+[kpi:rebalance_time]
+type = rebalance_time
+segments = bg_8k_scale_up
+
+[kpi:kv_latency]
+type = kv_latency
+segments = bg_8k_scale_up, bg_16k
+"""
+
+        with tempfile.NamedTemporaryFile("w", suffix=".test", delete=False) as temp_file:
+            temp_file.write(config_data)
+            temp_path = temp_file.name
+
+        self.addCleanup(lambda: os.remove(temp_path) if os.path.exists(temp_path) else None)
+
+        test_config = TestConfig()
+        test_config.parse(temp_path)
+
+        self.assertEqual(test_config.scenario_settings.phases[0], "setup")
+        access = test_config.named_sections("access", base="access")
+        self.assertEqual(sorted(access), ["bg_16k", "bg_8k"])
+        self.assertEqual(access["bg_16k"]["throughput"], "16000")
+        self.assertEqual(access["bg_16k"]["reads"], "80")  # merged over [access]
+        self.assertEqual(access["bg_8k"]["throughput"], "8000")
+
+        # [rebalance] is merged into [rebalance:*] as the base, and [rebalance:up_to_6:sub] is a
+        # child of up_to_6, not a rebalance of its own.
+        rebalances = test_config.named_sections("rebalance", base="rebalance")
+        self.assertEqual(sorted(rebalances), ["down_to_3", "up_to_6"])
+        self.assertEqual(rebalances["up_to_6"], {"nodes_after": "6", "rebalance_timeout": "18000"})
+        self.assertEqual(
+            test_config.named_sections("rebalance")["up_to_6"],
+            {"nodes_after": "6", "rebalance_timeout": "18000"},
+        )
+        self.assertEqual(
+            test_config.named_sections("rebalance:up_to_6"), {"sub": {"nodes_after": "7"}}
+        )
+        self.assertEqual(
+            test_config.scenario_kpis_settings.reporters, ["rebalance_time", "kv_latency"]
+        )
+
+    def test_scenario_runner_executes_registered_commands(self):
+        previous_worker_type = os.environ.get("WORKER_TYPE")
+        os.environ["WORKER_TYPE"] = "local"
+        self.addCleanup(
+            lambda: (
+                os.environ.pop("WORKER_TYPE", None)
+                if previous_worker_type is None
+                else os.environ.update({"WORKER_TYPE": previous_worker_type})
+            )
+        )
+
+        from perfrunner.tests.scenario import PhaseCommand, ScenarioRunner, build_plan
+
+        config_data = """
+[cluster]
+initial_nodes = 1
+
+[scenario]
+phases = phase_a, phase_b, final
+
+[scenario:phase_a]
+type = alpha
+
+[scenario:phase_b]
+type = beta
+
+[scenario:final]
+type = noop
+"""
+
+        with tempfile.NamedTemporaryFile("w", suffix=".test", delete=False) as temp_file:
+            temp_file.write(config_data)
+            temp_path = temp_file.name
+
+        self.addCleanup(lambda: os.remove(temp_path) if os.path.exists(temp_path) else None)
+
+        test_config = TestConfig()
+        test_config.parse(temp_path)
+        executed_phases = []
+
+        class RecordCommand(PhaseCommand):
+            def execute(self, services, state, record):
+                executed_phases.append((record.name, record.type))
+
+        plan, diagnostics = build_plan(
+            test_config,
+            commands={"alpha": RecordCommand, "beta": RecordCommand, "noop": RecordCommand},
+        )
+        diagnostics.check()
+        runner = ScenarioRunner(plan, services=Mock())
+
+        runner.run()
+
+        self.assertEqual(
+            executed_phases,
+            [("phase_a", "alpha"), ("phase_b", "beta"), ("final", "noop")],
+        )
+
+    def parse_with_scenario_file(self, test_text, scenario_text, override=None):
+        directory = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        scenario_path = directory / "base.scenario"
+        scenario_path.write_text(scenario_text)
+        test_path = directory / "case.test"
+        test_path.write_text(test_text.format(scenario=scenario_path))
+
+        test_config = TestConfig()
+        test_config.parse(str(test_path), override=override)
+        return test_config
+
+    SCENARIO_FILE = """
+[test_case]
+test = perfrunner.tests.scenario.ScenarioDebugTest
+
+[scenario]
+phases = a, b
+
+[scenario:a]
+type = noop
+time = 10
+
+[scenario:b]
+type = noop
+
+[scenario_kpis]
+reporters = rebalance_time
+
+[kpi:rebalance_time]
+type = rebalance_time
+"""
+
+    TEST_FILE = """
+[test_case]
+scenario = {scenario}
+use_workers = 0
+mode = fast
+
+[scenario:a]
+time = 20
+"""
+
+    def test_scenario_file_is_merged_per_option_and_the_test_config_wins(self):
+        test_config = self.parse_with_scenario_file(self.TEST_FILE, self.SCENARIO_FILE)
+
+        phases = test_config.named_sections("scenario")
+        self.assertEqual(phases["a"], {"type": "noop", "time": "20"})
+        self.assertEqual(phases["b"], {"type": "noop"})
+        self.assertEqual(test_config.scenario_settings.phases, ["a", "b"])
+        self.assertEqual(test_config.scenario_kpis_settings.reporters, ["rebalance_time"])
+        kpis = test_config.named_sections("kpi")
+        self.assertEqual(kpis, {"rebalance_time": {"type": "rebalance_time"}})
+        self.assertEqual(test_config.local_sections, {"test_case", "scenario:a"})
+
+    def test_test_class_comes_from_the_scenario_file(self):
+        test_case = self.parse_with_scenario_file(self.TEST_FILE, self.SCENARIO_FILE).test_case
+
+        self.assertEqual(test_case.test_class, "ScenarioDebugTest")
+        self.assertEqual(test_case.use_workers, 0)
+        self.assertEqual(test_case.options, {"mode": "fast"})  # no `scenario`
+
+    def test_an_override_can_change_the_scenario_reference(self):
+        other = self.SCENARIO_FILE.replace("phases = a, b", "phases = b")
+        other_path = Path(tempfile.mkdtemp()) / "other.scenario"
+        self.addCleanup(shutil.rmtree, other_path.parent, ignore_errors=True)
+        other_path.write_text(other)
+
+        test_config = self.parse_with_scenario_file(
+            self.TEST_FILE, self.SCENARIO_FILE, override=[f'test_case.scenario."{other_path}"']
+        )
+
+        self.assertEqual(test_config.scenario_settings.phases, ["b"])
+
+    def test_skip_is_set_by_override_and_turns_off_posting(self):
+        test_text = self.TEST_FILE + "\n[stats]\npost_to_sf = 1\n"
+        test_config = self.parse_with_scenario_file(
+            test_text, self.SCENARIO_FILE, override=["scenario.skip.a"]
+        )
+
+        self.assertEqual(test_config.scenario_settings.skip, ["a"])
+        self.assertEqual(test_config.stats_settings.post_to_sf, 0)
+
+        # Without `skip`, [stats] is left alone.
+        plain = self.parse_with_scenario_file(test_text, self.SCENARIO_FILE)
+        self.assertEqual(plain.scenario_settings.skip, [])
+        self.assertEqual(plain.stats_settings.post_to_sf, 1)
+
+    def test_skip_creates_the_stats_section_if_the_config_has_none(self):
+        test_config = self.parse_with_scenario_file(
+            self.TEST_FILE, self.SCENARIO_FILE, override=["scenario.skip.b"]
+        )
+
+        self.assertEqual(test_config.stats_settings.post_to_sf, 0)
+
+    def test_invalid_scenario_files_and_configs_are_rejected(self):
+        broken = {
+            "a disallowed section": self.SCENARIO_FILE + "\n[cluster]\ninitial_nodes = 1\n",
+            "another [test_case] option": self.SCENARIO_FILE.replace(
+                "test = perfrunner.tests.scenario.ScenarioDebugTest",
+                "test = perfrunner.tests.scenario.ScenarioDebugTest\nuse_workers = 0",
+            ),
+            "no test": self.SCENARIO_FILE.replace(
+                "test = perfrunner.tests.scenario.ScenarioDebugTest", ""
+            ),
+            "skip": self.SCENARIO_FILE.replace("phases = a, b", "phases = a, b\nskip = a"),
+        }
+        for name, scenario_text in broken.items():
+            with self.subTest(name), self.assertRaises(SystemExit):
+                self.parse_with_scenario_file(self.TEST_FILE, scenario_text)
+
+        with self.subTest("test set in both files"), self.assertRaises(SystemExit):
+            self.parse_with_scenario_file(
+                self.TEST_FILE.replace("use_workers", "test = x.Y\nuse_workers"),
+                self.SCENARIO_FILE,
+            )
+        with self.subTest("skip in the test config"), self.assertRaises(SystemExit):
+            self.parse_with_scenario_file(
+                self.TEST_FILE + "\n[scenario]\nskip = a\n", self.SCENARIO_FILE
+            )
+        with self.subTest("missing file"), self.assertRaises(SystemExit):
+            self.parse_with_scenario_file(
+                self.TEST_FILE,
+                self.SCENARIO_FILE,
+                override=['test_case.scenario."nowhere.scenario"'],
+            )

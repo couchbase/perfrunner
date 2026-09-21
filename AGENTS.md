@@ -38,6 +38,7 @@ test orchestration, and result reporting. Owned by the Couchbase Performance Tea
 | `sdks/` | SDK-specific helper programs (dotnet/go/java config-push benchmarks) |
 | `tests/` | ~500+ `.test` config files (INI-style), organized by feature subdirs |
 | `collections/` | JSON bucket/scope/collection topology configs used by test configs |
+| `scenarios/` | Shared `.scenario` files: the phases and KPIs a scenario test config inherits via `[test_case] scenario` |
 | `clusters/` | Cluster spec / inventory files (`*.spec`) |
 | `certificates/` | TLS auto-generated certs/keys used by cluster deployments (sensitive, see below) |
 | `playbooks/` | Ansible provisioning automation |

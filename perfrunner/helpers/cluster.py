@@ -2,7 +2,7 @@ import random
 import time
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Optional, Union
 from uuid import uuid4
 
 from logger import logger
@@ -634,6 +634,9 @@ class DefaultClusterManager(ClusterManagerBase):
         self.remote.restart()
         self.wait_until_healthy()
         self.enable_auto_failover()
+
+    def restart_buckets(self):
+        self._restart_clusters()
 
     def configure_ns_server(self):
         """Configure ns_server using diag/eval.
@@ -1520,7 +1523,17 @@ class CapellaClusterManager(ClusterManagerBase):
             return
 
         payloads = [payload.strip("'") for payload in diag_eval_settings.payloads]
+        self._run_diag_eval_script(
+            payloads, diag_eval_settings.restart_services, diag_eval_settings.restart_delay
+        )
 
+    def _run_diag_eval_script(
+        self, payloads: list[str], restart_services: list[str], restart_delay: int = 5
+    ):
+        """Run the payloads on every cluster, then restart the named ns_server ports.
+
+        Auto-failover is off while the ports restart.
+        """
         for master in self.cluster_spec.masters:
             autofailover_settings = self.rest.get_auto_failover_settings(master)
             enabled = str(autofailover_settings["enabled"]).lower()
@@ -1530,10 +1543,7 @@ class CapellaClusterManager(ClusterManagerBase):
 
             logger.info(f"Running diag/eval payloads on Capella cluster ({master})")
             _, execution_id, timeout_secs = self.rest.submit_diag_eval_script(
-                master,
-                payloads,
-                diag_eval_settings.restart_services,
-                diag_eval_settings.restart_delay,
+                master, payloads, restart_services, restart_delay
             )
             self.monitor.wait_for_script_execution(
                 master, execution_id, timeout_secs=timeout_secs + 60
@@ -1542,6 +1552,13 @@ class CapellaClusterManager(ClusterManagerBase):
             self.monitor.monitor_node_health(master)
 
             self.rest.set_auto_failover(master, enabled, failover_timeouts, disk_failover_timeout)
+
+    def restart_buckets(self):
+        """Restart kv on every node.
+
+        Each bucket is recreated from its config and its DCP connections reopen.
+        """
+        self._run_diag_eval_script([], ["kv"])
 
 
 class KubernetesClusterManager:
@@ -1710,3 +1727,10 @@ class KubernetesClusterManager:
             self.remote.create_ingresses(lb_scheme, cng_enabled)
         except Exception as e:
             logger.error(f"Failed to create ingress: {e}")
+
+
+ClusterManagerType = Union[
+    DefaultClusterManager,
+    CapellaClusterManager,
+    KubernetesClusterManager,
+]

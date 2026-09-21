@@ -24,11 +24,11 @@ def timeit(method: Callable, *args, **kwargs) -> float:
     return time.time() - t0  # Elapsed time in seconds
 
 
-@decorator
-def with_stats(method: Callable, *args, **kwargs) -> Union[float, None]:
-    test = args[0]
-    phase_name = method.__name__
+def prepare_stats_agent(test: PerfTest, phase_name: str) -> Union[CbAgent, PrometheusAgent]:
+    """Prepare the agent for one stats phase; the caller enters and exits it.
 
+    Shared by `with_stats` and scenario stats segments so both start a phase the same way.
+    """
     # Use PrometheusAgent if configured, otherwise use CbAgent
     agent = test.collector_agent or CbAgent(test=test, phase=phase_name)
     if isinstance(agent, PrometheusAgent):
@@ -38,7 +38,12 @@ def with_stats(method: Callable, *args, **kwargs) -> Union[float, None]:
 
     drain_spring_data_files(test)
 
-    with agent:
+    return agent
+
+
+@decorator
+def with_stats(method: Callable, *args, **kwargs) -> Union[float, None]:
+    with prepare_stats_agent(args[0], method.__name__):
         return method(*args, **kwargs)
 
 

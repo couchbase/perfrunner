@@ -30,6 +30,7 @@ from perfrunner.settings import (
     TestConfig,
 )
 from perfrunner.workloads import spring_workload
+from perfrunner.workloads.agent_memory import run_perf_agentmemory_task
 from perfrunner.workloads.ai_bench import run_aibench_task
 from perfrunner.workloads.analytics.custom.driver import (
     DEFAULT_REQUEST_TIMEOUT_SECS,
@@ -395,6 +396,12 @@ def aibench_task(*args):
 @store_pid
 def mcp_http_task(*args):
     run_mcp_http_task(*args)
+
+
+@celery.task(bind=True)
+@store_pid
+def perf_agentmemory_task(*args):
+    run_perf_agentmemory_task(*args)
 
 
 @celery.task(bind=True)

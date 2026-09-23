@@ -1285,6 +1285,39 @@ class MetricHelper:
             latencies, metric_id=metric_id, title=title, order_by=self.query_id, chirality=-1
         )
 
+    def ams_throughput(self, label: str, rps: float) -> Metric:
+        metric_id = f"{self.test_config.name}_ams_throughput_{label}".replace(".", "")
+        title = f"Agent Memory Throughput (req/sec), {self._title} - {label}"
+        return self._metric(round(rps, 1), metric_id=metric_id, title=title, chirality=1)
+
+    def ams_latency(self, label: str, percentile: str, ms: float) -> Metric:
+        clean = percentile.replace("(", "").replace(")", "").replace(".", "").replace(" ", "_")
+        metric_id = f"{self.test_config.name}_ams_latency_{clean}_{label}".replace(".", "")
+        title = f"Agent Memory {percentile} latency (ms), {self._title} - {label}"
+        return self._metric(round(ms, 1), metric_id=metric_id, title=title, chirality=-1)
+
+    def ams_latency_stability(self, label: str, ratio: float) -> Metric:
+        metric_id = f"{self.test_config.name}_ams_search_p99_stability_{label}".replace(".", "")
+        title = (
+            f"Agent Memory search worst 5-min P99 / trailing-hour P99 (x), {self._title} - {label}"
+        )
+        return self._metric(round(ratio, 2), metric_id=metric_id, title=title, chirality=-1)
+
+    def ams_rated_throughput(self, label: str, rps: float) -> Metric:
+        metric_id = f"{self.test_config.name}_ams_rated_rps_{label}".replace(".", "")
+        title = f"Agent Memory Rated Load (req/sec), {self._title} - {label}"
+        return self._metric(round(rps, 1), metric_id=metric_id, title=title, chirality=1)
+
+    def ams_rated_vus(self, label: str, vus: int) -> Metric:
+        metric_id = f"{self.test_config.name}_ams_rated_vus_{label}".replace(".", "")
+        title = f"Agent Memory Rated Concurrency (VUs), {self._title} - {label}"
+        return self._metric(vus, metric_id=metric_id, title=title, chirality=1)
+
+    def ams_error_rate(self, label: str, rate: float) -> Metric:
+        metric_id = f"{self.test_config.name}_ams_error_rate_{label}".replace(".", "")
+        title = f"Agent Memory Error Rate (%), {self._title} - {label}"
+        return self._metric(round(rate * 100, 3), metric_id=metric_id, title=title, chirality=-1)
+
     def webhook_success_rate(self, total: int, successful: int, label: str = "") -> Metric:
         metric_id = f"webhook_success_rate_{label}" if label else "webhook_success_rate"
         metric_id = metric_id.replace(".", "")

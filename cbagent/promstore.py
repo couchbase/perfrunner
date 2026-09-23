@@ -14,9 +14,16 @@ PERF_METRICS_PREFIX = "perf_"
 # Namespace for metrics read from a provider's control plane rather than measured here.
 CAPELLA_METRICS_PREFIX = "capella_"
 
+# A managed Agent Memory Server's own namespace, so its stats are pushed under the names
+# the exporter would have used.
+AGENTMEMORY_METRICS_PREFIX = "agentmemory_"
+
 # Any character outside the Prometheus metric-name charset gets replaced with `_`.
 # Prometheus metric names must match [a-zA-Z_:][a-zA-Z0-9_:]*.
 _INVALID_METRIC_NAME_CHAR = re.compile(r"[^a-zA-Z0-9_:]")
+
+# Label names must match [a-zA-Z_][a-zA-Z0-9_]*; a leading "__" is reserved.
+_LABEL_NAME = re.compile(r"^(?!__)[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
 class PromStore:
@@ -89,8 +96,13 @@ class PromStore:
         bucket: Optional[str] = None,
         index: Optional[str] = None,
         collector: Optional[str] = None,
+        extra: Optional[dict] = None,
     ) -> str:
-        """Build Prometheus label string from optional dimensions."""
+        """Build Prometheus label string from optional dimensions.
+
+        ``extra`` adds a source's own dimensions (an endpoint, a model). They never
+        replace the fixed ones, and a name Prometheus would reject is dropped.
+        """
         labels = {"job": self.snapshot_id}
         if cluster:  # Disambiguates same-named buckets/nodes across clusters (e.g. XDCR)
             labels["cluster"] = cluster
@@ -102,6 +114,9 @@ class PromStore:
             labels["index"] = index
         if collector:  # Intended for cross referencing with the legacy collectors only
             labels["collector"] = collector
+        for name, value in (extra or {}).items():
+            if name not in labels and _LABEL_NAME.match(name) and value is not None:
+                labels[name] = str(value)
 
         label_parts = [f'{k}="{self._sanitise_label_value(v)}"' for k, v in labels.items()]
         return "{" + ",".join(label_parts) + "}"
@@ -134,13 +149,14 @@ class PromStore:
         index: Optional[str] = None,
         collector: Optional[str] = None,
         timestamp: Optional[int] = None,
+        labels: Optional[dict] = None,
     ) -> str:
         """Build the Prometheus exposition body for a set of samples.
 
         ``timestamp`` is epoch milliseconds and passed through unchanged; None lets
         the import endpoint stamp ingestion time.
         """
-        labels_str = self._build_labels(cluster, server, bucket, index, collector)
+        labels_str = self._build_labels(cluster, server, bucket, index, collector, labels)
         timestamp_ms = int(timestamp) if timestamp is not None else None
         return self._format_metrics(data, labels_str, timestamp_ms)
 
@@ -153,6 +169,7 @@ class PromStore:
         index: Optional[str] = None,
         collector: Optional[str] = None,
         timestamp: Optional[int] = None,
+        labels: Optional[dict] = None,
     ):
         """Push metrics to Prometheus via import endpoint.
 
@@ -165,8 +182,11 @@ class PromStore:
             collector: Collector name label.
             timestamp: Epoch milliseconds (the unit collectors record and the
                 import endpoint expects). If None, Prometheus uses current time.
+            labels: Extra label name -> value pairs, e.g. a source's own dimensions.
         """
-        self._post(self._build_body(data, cluster, server, bucket, index, collector, timestamp))
+        self._post(
+            self._build_body(data, cluster, server, bucket, index, collector, timestamp, labels)
+        )
 
     def append_batch(self, rows: Iterable[dict]):
         """Push many samples in a single request.
@@ -204,9 +224,10 @@ class PromStore:
         index: Optional[str] = None,
         collector: Optional[str] = None,
         timestamp: Optional[int] = None,
+        labels: Optional[dict] = None,
     ):
         """Async version of append(). ``timestamp`` is epoch milliseconds."""
-        body = self._build_body(data, cluster, server, bucket, index, collector, timestamp)
+        body = self._build_body(data, cluster, server, bucket, index, collector, timestamp, labels)
 
         try:
             async with self.async_session.post(

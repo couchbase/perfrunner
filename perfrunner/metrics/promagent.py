@@ -4,7 +4,7 @@ from datetime import datetime
 from multiprocessing import Process
 from threading import Event, Thread
 from typing import Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from cbagent.promstore import PromStore
 from logger import logger
@@ -207,6 +207,19 @@ class PrometheusAgent:
             },
             "label": os.getenv("BUILD_URL", ""),
         }
+        if ams_host := urlparse(
+            self.cluster_spec.infrastructure_agent_memory.get("endpoint", "")
+        ).hostname:
+            # Tags the snapshot with the product so its dashboard is attached. Its scrape
+            # finds nothing (the ALB returns 404 for /metrics, and config-manager cannot
+            # send the bearer token), so the series are pushed by agentmemory_stats.
+            payload["configs"].append({
+                "hostnames": [ams_host],
+                "port": 443,
+                "scheme": "https",
+                "type": "static",
+                "product": "agentmemory",
+            })
         if sgw_hostnames := self._sgw_scrape_hostnames():
             payload["configs"].append({
                 "hostnames": sgw_hostnames,

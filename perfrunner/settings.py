@@ -218,6 +218,10 @@ class ClusterSpec(Config):
         return self.config.get("infrastructure", "model_services", fallback="false") == "true"
 
     @property
+    def has_agent_memory_infrastructure(self) -> bool:
+        return self.config.get("infrastructure", "agent_memory", fallback="false") == "true"
+
+    @property
     def generated_cloud_config_path(self):
         if self.cloud_infrastructure:
             return "cloud/infrastructure/generated/infrastructure_config.json"
@@ -276,6 +280,13 @@ class ClusterSpec(Config):
             if self.config.has_section(model_kind):
                 models[model_kind] = self._get_options_as_dict(model_kind)
         return models
+
+    @property
+    def infrastructure_agent_memory(self) -> dict:
+        """Return the [agent_memory] spec section (deployment shape + ids written back)."""
+        if self.config.has_section("agent_memory"):
+            return self._get_options_as_dict("agent_memory")
+        return {}
 
     @property
     def external_client(self) -> bool:
@@ -4911,6 +4922,55 @@ class AIBenchSettings(PhaseSettings):
         self.ops = int(self.ops)
 
 
+class PerfAgentMemorySettings(PhaseSettings):
+    """Provides settings for the perf-agentmemory workload driver ([perf_agentmemory])."""
+
+    # The leading '@' makes clone_git_repo inject GITHUB_ACCESS_TOKEN (private repo)
+    REPO = "@https://github.com/couchbaselabs/perf-agentmemory.git"
+    BRANCH = "main"
+
+    def __init__(self, options: dict):
+        super().__init__(options)
+        self.repo = options.get("repo", self.REPO)
+        self.branch = options.get("branch", self.BRANCH)
+
+        self.driver_dir = "perf-agentmemory"
+        self.scenario = options.get("scenario", "00_smoke")
+        self.smoke = maybe_atoi(options.get("smoke", "false"))
+        # Each run targets a freshly deployed AMS, so a seed pool left over from a
+        # previous target would point the workload at users that do not exist
+        self.reseed = maybe_atoi(options.get("reseed", "true"))
+
+        # Set by the test when a snapshot exists: k6 remote-writes into it
+        self.prom_rw_url = ""
+        self.prom_rw_job = ""
+
+        # Sizing ladder: with vu_levels set, every row runs once per level and its
+        # rated load is the highest level.
+        self.vu_levels = [int(v) for v in options.get("vu_levels", "").split()]
+        self.rows = {}
+        for line in options.get("rows", "").splitlines():
+            name, sep, pairs = line.partition(":")
+            if sep and name.strip():
+                self.rows[name.strip()] = dict(
+                    pair.split("=", 1) for pair in pairs.split() if "=" in pair
+                )
+        self.max_error_rate = float(options.get("max_error_rate", 0.01))
+        self.max_p95_ms = float(options.get("max_p95_ms", 1000))
+        self.stop_on_breach = maybe_atoi(options.get("stop_on_breach", "true"))
+        # Ladder: how long to wait for the extraction queue to empty between rows
+        self.drain_timeout_mins = float(options.get("drain_timeout_mins", 20))
+        self.tls_skip_verify = maybe_atoi(options.get("tls_skip_verify", "true"))
+
+        # Extra environment for run.sh as comma- or newline-separated KEY=VALUE
+        # pairs, e.g. driver_env = MAX_VUS=50,N_USERS=100
+        self.driver_env = {}
+        for pair in options.get("driver_env", "").replace("\n", ",").split(","):
+            if "=" in pair:
+                key, _, value = pair.partition("=")
+                self.driver_env[key.strip()] = value.strip()
+
+
 class AppTelemetrySettings:
     """Provides settings to control app telemetry."""
 
@@ -5553,6 +5613,11 @@ class TestConfig(Config):
         return AIBenchSettings(options)
 
     @property
+    def perf_agentmemory_settings(self) -> PerfAgentMemorySettings:
+        options = self._get_options_as_dict("perf_agentmemory")
+        return PerfAgentMemorySettings(options)
+
+    @property
     def app_telemetry_settings(self) -> AppTelemetrySettings:
         options = self._get_options_as_dict("telemetry")
         return AppTelemetrySettings(options)
@@ -5609,6 +5674,23 @@ class MCPTargetSettings(TargetSettings):
     def __init__(self, host: str, bucket: str, port: int):
         super().__init__(host, bucket, "", "")
         self.port = port
+
+
+class AgentMemoryTargetSettings(TargetSettings):
+    def __init__(
+        self,
+        host: str,
+        bucket: str,
+        endpoint: str,
+        auth_token: str,
+        auth_token_admin: str = "",
+        prefix: str = None,
+        cloud: dict = {},
+    ):
+        super().__init__(host, bucket, "", "", prefix, cloud)
+        self.ams_endpoint = endpoint
+        self.auth_token = auth_token
+        self.auth_token_admin = auth_token_admin
 
 
 class TargetIterator(Iterable):

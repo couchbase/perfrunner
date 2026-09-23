@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 from unittest import TestCase
+from unittest.mock import patch
 
 from perfrunner.remote import api, executor
 
@@ -23,6 +24,10 @@ class RemoteApiTest(TestCase):
             self.created[host] = session
             return session
 
+        # Importing cbagent sets a pipefail shell on the global env: pin the default
+        shell = patch.object(api.env, "shell", api._Env().shell)
+        shell.start()
+        self.addCleanup(shell.stop)
         self.scripted = {}
         self._saved_pool = api.pool
         api.pool = executor.ConnectionPool(factory)

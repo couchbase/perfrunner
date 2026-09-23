@@ -2406,6 +2406,53 @@ def run_aibench(options: str, api_key: str, gateway_endpoint: str):
             local(f"env/bin/ai_bench {options} > ai_bench.log 2>&1")
 
 
+PERF_AGENTMEMORY_DIR = "perf-agentmemory"
+
+
+def clone_perf_agentmemory(repo: str, branch: str):
+    clone_git_repo(repo=repo, branch=branch, target_dir=PERF_AGENTMEMORY_DIR)
+    # The clone is uploaded to the clients as-is, so keep the access token out of .git/config
+    local(f"git -C {PERF_AGENTMEMORY_DIR} remote set-url origin {repo.removeprefix('@')}")
+
+
+def copy_perf_agentmemory_to_remote(hosts: list[str], user: str, password: str, worker_home: str):
+    to_directory = os.path.join(worker_home, PERF_AGENTMEMORY_DIR)
+    for host in hosts:
+        upload_directory(PERF_AGENTMEMORY_DIR, host, user, password, to_directory)
+
+
+def _perf_agentmemory_path_prefix() -> str:
+    """Put the driver's own venv and perfrunner's env/bin first on PATH.
+
+    run.sh execs bare `python3` and `k6`; the venv is built next to the driver
+    on the worker (see Remote.build_perf_agentmemory_on_clients).
+    """
+    perfrunner_env_bin = os.path.abspath(os.path.join(os.getcwd(), "env", "bin"))
+    return f'PATH="$(pwd)/.venv/bin:{perfrunner_env_bin}:$PATH"'
+
+
+def run_perf_agentmemory(driver_dir: str, scenario: str, flags: str, env: dict):
+    """Run one perf-agentmemory scenario via its run.sh (results land in its results/).
+
+    warn_only so a driver failure degrades to a warning instead of killing the celery
+    worker.
+    """
+    with lcd(driver_dir):
+        # run.sh can fail before creating its results dir; clearing the pointer
+        # stops the previous run's results/latest being reported as this run's
+        local("rm -f results/latest")
+        with shell_env(**env), warn_only():
+            result = local(
+                f"{_perf_agentmemory_path_prefix()} "
+                f"bash run.sh {scenario} {flags} > perf_agentmemory.log 2>&1"
+            )
+            if result.failed:
+                logger.warning(
+                    f"perf-agentmemory driver exited {result.return_code} for scenario "
+                    f"{scenario}; see perf_agentmemory.log"
+                )
+
+
 def copy_aibench_to_remote(hosts: list[str], user: str, password: str, worker_home: str):
     to_directory = os.path.join(worker_home, "ai_bench")
     for host in hosts:

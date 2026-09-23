@@ -6,6 +6,7 @@ Delete once the remote-layer migration it protects is complete.
 import os
 import tempfile
 from unittest import TestCase
+from unittest.mock import patch
 
 from perfrunner.remote import api, executor
 from perfrunner.settings import ClusterSpec
@@ -47,6 +48,10 @@ class RemoteCharacterisationTest(TestCase):
             self.created[host] = session
             return session
 
+        # Importing cbagent sets a pipefail shell on the global env: pin the default
+        shell = patch.object(api.env, "shell", api._Env().shell)
+        shell.start()
+        self.addCleanup(shell.stop)
         self._saved_pool = api.pool
         api.pool = executor.ConnectionPool(factory)
 

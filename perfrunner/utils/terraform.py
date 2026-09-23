@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 import json
 import os
+import socket
+import ssl
 from argparse import ArgumentParser, Namespace
 from collections import Counter
 from ipaddress import IPv4Network
@@ -1015,6 +1017,32 @@ class ControlPlaneManager:
         with open(CAPELLA_CREDS_FILE, "r") as f:
             existing_creds = json.load(f)
         return existing_creds.get("model_api_keys", {}).get("model_api_key_id", "")
+
+    @staticmethod
+    def save_ams_api_key(role: str, key_id: str, secret: str):
+        """Save an Agent Memory Server API key in the temporary credentials file."""
+        existing_creds = {}
+        try:
+            with open(CAPELLA_CREDS_FILE, "r") as f:
+                existing_creds = json.load(f)
+        except Exception:
+            pass
+
+        ams_keys = existing_creds.get("ams_api_keys", {})
+        ams_keys[role] = {"id": key_id, "secret": secret}
+        existing_creds["ams_api_keys"] = ams_keys
+        with open(CAPELLA_CREDS_FILE, "w") as f:
+            json.dump(existing_creds, f)
+
+    @staticmethod
+    def get_ams_api_key(role: str) -> dict:
+        """Get an Agent Memory Server API key entry ({id, secret}) by role."""
+        if not os.path.isfile(CAPELLA_CREDS_FILE):
+            return {}
+
+        with open(CAPELLA_CREDS_FILE, "r") as f:
+            existing_creds = json.load(f)
+        return existing_creds.get("ams_api_keys", {}).get(role, {})
 
 
 class CapellaProvisionedDeployer(CloudVMDeployer):
@@ -2533,6 +2561,348 @@ class CapellaModelServicesDeployer(CapellaProvisionedDeployer):
         )
 
 
+class CapellaAgentMemoryDeployer(CapellaProvisionedDeployer):
+    """Deploy an Agent Memory Server (AMS) on top of a provisioned Capella cluster."""
+
+    AMS_DEPLOY_TIMEOUT_MINS = 60
+    AMS_POLL_INTERVAL_SECS = 30
+    AMS_SETTLE_TIMEOUT_MINS = 15
+    AMS_SETTLE_ROUNDS = 3
+    API_KEY_ROLES = ["ams_rw", "ams_admin"]
+    SPEC_SECTION = "agent_memory"
+    BUCKET = "agent-memory"
+
+    # Rate budget at the create-time maximum, so the model budget is not the ceiling
+    ADVANCED_CONFIG_DEFAULTS = {"maxRequestsPerMinute": 10000, "maxTokensPerMinute": 10000000}
+
+    # [agent_memory] option name -> create payload advancedConfig field
+    ADVANCED_CONFIG_OPTIONS = {
+        "summary_token_limit": ("summaryTokenLimit", int),
+        "processing_batch_size": ("processingBatchSize", int),
+        "max_requests_per_minute": ("maxRequestsPerMinute", int),
+        "max_tokens_per_minute": ("maxTokensPerMinute", int),
+        "max_concurrent_tasks": ("maxConcurrentTasks", int),
+        "per_request_token_limit": ("perRequestTokenLimit", int),
+        "idle_sleep_seconds": ("idleSleepSeconds", float),
+        "queue_max_size": ("queueMaxSize", int),
+        "max_fail_count": ("maxFailCount", int),
+        "task_timeout_seconds": ("taskTimeoutSeconds", int),
+    }
+
+    def __init__(self, infra_spec: ClusterSpec, options: Namespace):
+        super().__init__(infra_spec, options)
+        self.ams_spec = self.infra_spec.infrastructure_agent_memory
+
+    def deploy(self):
+        # Deploy the backing cluster first
+        super().deploy()
+        # Now deploy the AMS on top of it
+        self.deploy_agent_memory()
+
+    def destroy(self):
+        try:
+            self.destroy_agent_memory()
+        except Exception as e:
+            logger.error(f"Error while destroying agent memory server: {e}")
+
+        return super().destroy()
+
+    def _ams_base_url(self, cluster_id: str) -> str:
+        return (
+            f"{self.provisioned_api.internal_url}/v2/organizations/{self.tenant_id}"
+            f"/projects/{self.project_id}/clusters/{cluster_id}/agentmemoryservers"
+        )
+
+    def _save_spec_option(self, option: str, value: str):
+        self.infra_spec.config.set(self.SPEC_SECTION, option, value)
+        self.infra_spec.update_spec_file()
+        # ams_spec is a copy of the section taken at init, and later steps read it
+        self.ams_spec[option] = value
+
+    def deploy_agent_memory(self):
+        logger.info("Deploying agent memory server...")
+        cluster_id = self.infra_spec.capella_cluster_ids[0]
+
+        self.create_ams_bucket(cluster_id)
+        integration_id = self.create_openai_integration()
+
+        ams_id = self.ams_spec.get("ams_id")
+        if ams_id:
+            # For working with a pre-created deployment and debugging purposes
+            logger.info(f"Skipping AMS creation, using existing AMS id {ams_id}")
+            self.wait_for_ams_status(cluster_id, ams_id, "healthy")
+        else:
+            with record_time("agent_memory_deployment"):
+                ams_id = self.create_ams(cluster_id, integration_id)
+                self.wait_for_ams_status(cluster_id, ams_id, "healthy")
+
+        self._store_ams_endpoint(cluster_id, ams_id)
+        self.add_ams_allowed_cidrs(cluster_id, ams_id)
+        self.create_ams_api_keys(cluster_id, ams_id)
+        self.wait_for_ams_endpoint()
+
+    def create_ams_bucket(self, cluster_id: str):
+        """Create the backing bucket for the AMS deployment (must pre-exist)."""
+        bucket = self.ams_spec.get("bucket", self.BUCKET)
+        quota = int(self.ams_spec.get("bucket_quota_mb", 1024))
+        # Capella rejects replicas=0 (the client library default) with BucketTooFewReplicas
+        replicas = int(self.ams_spec.get("bucket_replicas", 1))
+        logger.info(f"Creating AMS bucket '{bucket}' (quota {quota}MB, flush enabled)")
+        resp = self.provisioned_api.create_bucket(
+            self.tenant_id,
+            self.project_id,
+            cluster_id,
+            {"name": bucket, "memoryAllocationInMb": quota, "flush": True, "replicas": replicas},
+        )
+        if resp is not None and resp.status_code == 422 and "BucketNameExists" in resp.text:
+            logger.info(f"Bucket '{bucket}' already exists")
+            return
+        raise_for_status(resp)
+
+    def create_openai_integration(self) -> str:
+        """Create (or reuse) the OpenAI integration referenced by embedding/llm config."""
+        if integration_id := self.ams_spec.get("integration_id"):
+            logger.info(f"Using existing model integration id {integration_id}")
+            return integration_id
+
+        provider_key = os.getenv("PROVIDER_KEY")
+        if not provider_key:
+            logger.interrupt("PROVIDER_KEY must be set to create the OpenAI integration")
+
+        url = f"{self.provisioned_api.internal_url}/v2/organizations/{self.tenant_id}/integrations"
+        payload = {
+            "integrationType": "openAI",
+            # The control plane only accepts alphanumeric integration names
+            "name": f"amsopenai{self.uuid}",
+            "data": {"key": provider_key},
+        }
+        logger.info("Creating OpenAI integration for AMS")
+        resp = self.provisioned_api.do_internal_request(url, "POST", json.dumps(payload))
+        raise_for_status(resp)
+        integration_id = resp.json().get("id")
+        logger.info(f"Created integration id {integration_id}")
+        self._save_spec_option("integration_id", integration_id)
+        self._save_spec_option("integration_created", "true")
+        return integration_id
+
+    def _build_create_payload(self, integration_id: str) -> dict:
+        advanced = dict(self.ADVANCED_CONFIG_DEFAULTS)
+        for option, (field, cast) in self.ADVANCED_CONFIG_OPTIONS.items():
+            if (value := self.ams_spec.get(option)) is not None:
+                advanced[field] = cast(value)
+
+        config = {
+            "nodeConfig": {
+                "instanceType": self.ams_spec.get("instance_type", "small"),
+                "nodeCount": int(self.ams_spec.get("instance_capacity", 1)),
+            },
+            "bucket": self.ams_spec.get("bucket", self.BUCKET),
+            "memoryBlockTTL": None,
+            "embedding": {
+                "integrationId": integration_id,
+                "model": self.ams_spec.get("embedding_model", "text-embedding-3-small"),
+            },
+            "llm": {
+                "integrationId": integration_id,
+                "model": self.ams_spec.get("llm_model", "gpt-4o-mini"),
+            },
+            "semanticExtraction": {
+                "enabled": bool(maybe_atoi(self.ams_spec.get("semantic_extraction", "true")))
+            },
+            "advancedConfig": advanced,
+        }
+        if ttl := self.ams_spec.get("memory_block_ttl"):
+            config["memoryBlockTTL"] = int(ttl)
+
+        return {
+            "name": f"perf-ams-{self.uuid}",
+            "description": "perfrunner Agent Memory deployment",
+            "config": config,
+        }
+
+    def create_ams(self, cluster_id: str, integration_id: str) -> str:
+        payload = self._build_create_payload(integration_id)
+        logger.info(f"Creating AMS with payload: {pretty_dict(payload)}")
+        resp = self.provisioned_api.do_internal_request(
+            self._ams_base_url(cluster_id), "POST", json.dumps(payload)
+        )
+        raise_for_status(resp)
+        ams_id = resp.json().get("id")
+        logger.info(f"AMS created with id {ams_id}")
+        # Store the id immediately so destroy works even if the rest fails
+        self._save_spec_option("ams_id", ams_id)
+        return ams_id
+
+    def get_ams(self, cluster_id: str, ams_id: str) -> dict:
+        resp = self.provisioned_api.do_internal_request(
+            f"{self._ams_base_url(cluster_id)}/{ams_id}", "GET"
+        )
+        if resp is None or resp.status_code == 404:
+            return {}
+        raise_for_status(resp)
+        return resp.json().get("data", {})
+
+    def wait_for_ams_status(self, cluster_id: str, ams_id: str, status: str):
+        """Poll the AMS record until it reaches `status` ('' = wait for 404/gone)."""
+        timeout_mins = int(self.ams_spec.get("deploy_timeout_mins", self.AMS_DEPLOY_TIMEOUT_MINS))
+        logger.info(f"Waiting for AMS {ams_id} to reach status '{status or 'deleted'}'")
+        t0 = time()
+        while time() - t0 < timeout_mins * 60:
+            data = self.get_ams(cluster_id, ams_id)
+            current = data.get("status", "").lower()
+            if current == status:
+                logger.info(f"AMS {ams_id} reached status '{status or 'deleted'}'")
+                return
+            if current in ("deploymentfailed", "destroyfailed"):
+                raise Exception(f"AMS {ams_id} entered terminal status {current}: {data}")
+            logger.info(f"AMS status: {current or 'gone'}")
+            sleep(self.AMS_POLL_INTERVAL_SECS)
+
+        raise Exception(
+            f"Timed out after {timeout_mins} mins waiting for AMS "
+            f"{ams_id} to reach status '{status or 'deleted'}'"
+        )
+
+    def _store_ams_endpoint(self, cluster_id: str, ams_id: str):
+        endpoint = self.get_ams(cluster_id, ams_id).get("network", {}).get("endpoint", "")
+        logger.info(f"AMS endpoint: {endpoint}")
+        self._save_spec_option("endpoint", endpoint)
+
+    @staticmethod
+    def _probe_health(ip: str, host: str, path: str) -> str:
+        """GET `path` from one load balancer node, returning the status code or error."""
+        # Readiness probe only (no credentials sent), so the cert is not verified
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        try:
+            with socket.create_connection((ip, 443), timeout=10) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host) as tls:
+                    # The WAF rejects requests without a User-Agent (403)
+                    request = (
+                        f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: perfrunner\r\n"
+                        "Accept: */*\r\nConnection: close\r\n\r\n"
+                    )
+                    tls.sendall(request.encode())
+                    status_line = tls.recv(128).split(b"\r\n", 1)[0].decode()
+            return status_line.split()[1]
+        except (OSError, IndexError) as e:
+            return type(e).__name__
+
+    def wait_for_ams_endpoint(self):
+        """Wait until every load balancer node behind the endpoint routes to the AMS."""
+        endpoint = self.ams_spec.get("endpoint", "")
+        url = urlparse(endpoint)
+        host, path = url.hostname, f"{url.path.rstrip('/')}/health"
+        if not host:
+            raise Exception(f"No AMS endpoint to probe, got {endpoint!r}")
+        timeout_mins = float(self.ams_spec.get("settle_timeout_mins", self.AMS_SETTLE_TIMEOUT_MINS))
+        logger.info(f"Waiting for every load balancer node to route {endpoint}")
+        good_rounds, statuses = 0, {}
+        t0 = time()
+        while time() - t0 < timeout_mins * 60:
+            try:
+                addresses = socket.getaddrinfo(host, 443, socket.AF_INET)
+                ips = sorted({address[4][0] for address in addresses})
+                statuses = {ip: self._probe_health(ip, host, path) for ip in ips}
+            except socket.gaierror as e:
+                statuses = {host: type(e).__name__}
+            good_rounds = good_rounds + 1 if set(statuses.values()) == {"200"} else 0
+            if good_rounds >= self.AMS_SETTLE_ROUNDS:
+                logger.info(f"AMS endpoint is served by all nodes: {statuses}")
+                return
+            logger.info(f"AMS endpoint node status: {statuses}")
+            sleep(10)
+
+        raise Exception(
+            f"Timed out after {timeout_mins} mins waiting for every load balancer node "
+            f"to route {endpoint}: {statuses}"
+        )
+
+    def add_ams_allowed_cidrs(self, cluster_id: str, ams_id: str):
+        """Add allowed CIDRs, if any, to the AMS WAF allowlist."""
+        cidrs = [cidr.strip() for cidr in self.ams_spec.get("allowed_cidrs", "").split(",")]
+        url = f"{self._ams_base_url(cluster_id)}/{ams_id}/allowedcidrs"
+        for cidr in filter(None, cidrs):
+            resp = self.provisioned_api.do_internal_request(
+                url, "POST", json.dumps({"cidr": cidr})
+            )
+            if resp is not None and resp.ok:
+                logger.info(f"AMS allowlist: added {cidr}")
+            else:
+                code = resp.status_code if resp is not None else "n/a"
+                body = resp.text[:200] if resp is not None else ""
+                logger.warning(f"Could not add {cidr} to AMS allowlist (status {code}): {body}")
+
+    def create_ams_api_keys(self, cluster_id: str, ams_id: str):
+        """Create one API key per role tier and persist the one-time secrets."""
+        url = f"{self._ams_base_url(cluster_id)}/{ams_id}/apikeys"
+        for role in self.API_KEY_ROLES:
+            payload = {
+                "name": f"perf-{role}-{self.uuid}",
+                "description": f"perfrunner {role} key",
+                "expiry": int(self.ams_spec.get("api_key_expiry_days", 7)),
+                "accessPolicy": {"roles": [role]},
+            }
+            resp = self.provisioned_api.do_internal_request(url, "POST", json.dumps(payload))
+            raise_for_status(resp)
+            key_data = resp.json()
+            # The secret is shown exactly once, never log it
+            logger.info(f"AMS API key created: role={role} id={key_data.get('id')}")
+            ControlPlaneManager.save_ams_api_key(
+                role, key_data.get("id", ""), key_data.get("apiKeySecret", "")
+            )
+
+    def destroy_agent_memory(self):
+        try:
+            self.destroy_ams()
+        finally:
+            # Deleting an AMS that never reached healthy currently fails, and that must
+            # not strand the integration created for it
+            self.destroy_model_integration()
+
+    def destroy_ams(self):
+        logger.info("Destroying agent memory server...")
+        ams_id = self.ams_spec.get("ams_id")
+        cluster_id = (
+            self.infra_spec.capella_cluster_ids[0] if self.infra_spec.capella_cluster_ids else ""
+        )
+        if not ams_id or not cluster_id:
+            logger.info("No AMS id recorded in the spec - nothing to destroy")
+            return
+
+        if not maybe_atoi(self.ams_spec.get("can_delete", "true")):
+            # Allow using shared deployments which we should not delete in our automation
+            logger.info(f"Skipping destroying AMS {ams_id}")
+            return
+
+        with record_time("agent_memory_deletion"):
+            resp = self.provisioned_api.do_internal_request(
+                f"{self._ams_base_url(cluster_id)}/{ams_id}", "DELETE"
+            )
+            if resp is not None and resp.status_code == 404:
+                logger.info(f"AMS {ams_id} already gone")
+            else:
+                raise_for_status(resp)
+                self.wait_for_ams_status(cluster_id, ams_id, "")
+
+    def destroy_model_integration(self):
+        integration_id = self.ams_spec.get("integration_id")
+        # A reused integration may back other deployments, so only delete our own
+        if not integration_id or not maybe_atoi(self.ams_spec.get("integration_created", "false")):
+            return
+
+        url = (
+            f"{self.provisioned_api.internal_url}/v2/organizations/{self.tenant_id}"
+            f"/integrations/{integration_id}"
+        )
+        resp = self.provisioned_api.do_internal_request(url, "DELETE")
+        if resp is None or not resp.ok:
+            logger.warning(f"Could not delete integration {integration_id}")
+        else:
+            logger.info(f"Deleted model integration {integration_id}")
+
+
 # CLI args.
 def get_args():
     parser = ArgumentParser()
@@ -2639,6 +3009,8 @@ def destroy():
         deployer = CapellaColumnarDeployer(infra_spec, args)
     elif infra_spec.has_model_services_infrastructure:
         deployer = CapellaModelServicesDeployer(infra_spec, args)
+    elif infra_spec.has_agent_memory_infrastructure:
+        deployer = CapellaAgentMemoryDeployer(infra_spec, args)
     else:
         deployer = CapellaProvisionedDeployer(infra_spec, args)
 
@@ -2707,6 +3079,8 @@ def main():
             deployer = CapellaColumnarDeployer(infra_spec, args)
         elif infra_spec.has_model_services_infrastructure:
             deployer = CapellaModelServicesDeployer(infra_spec, args)
+        elif infra_spec.has_agent_memory_infrastructure:
+            deployer = CapellaAgentMemoryDeployer(infra_spec, args)
         else:
             deployer = CapellaProvisionedDeployer(infra_spec, args)
 

@@ -1,0 +1,24 @@
+[test_case]
+test = perfrunner.tests.agent_memory.AgentMemoryTest
+
+[showfast]
+title = Agent Memory stability, 2-hour hold at 20 VUs, 500-token payloads, mixed 1:10, summary every turn
+component = aiservices
+category = agentmemory
+sub_category = {provider}
+
+[cluster]
+num_buckets = 0
+
+[perf_agentmemory]
+scenario = 08_kpi_mixed_step
+driver_env =
+    N_USERS=100
+    N_BLOCKS_PER_SESSION=10
+    WORKLOAD_RATIO=1:10
+    STEP_VUS=20
+    STEP_DURATION=120m
+    K6_RAW_OUT=true
+
+[stats]
+use_prometheus_metrics = true

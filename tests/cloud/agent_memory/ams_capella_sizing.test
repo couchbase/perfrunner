@@ -1,0 +1,26 @@
+[test_case]
+test = perfrunner.tests.agent_memory.AgentMemoryTest
+
+[showfast]
+title = Agent Memory sizing, 500-token payloads, mixed 1:1 and 1:10, summary every turn and every 10 turns
+component = aiservices
+category = agentmemory
+sub_category = {provider}
+
+[cluster]
+num_buckets = 0
+
+[perf_agentmemory]
+scenario = 08_kpi_mixed_step
+vu_levels = 5 10 25 40 50 75 100 150 200 250 300
+driver_env =
+    N_USERS=100
+    N_BLOCKS_PER_SESSION=10
+rows =
+    mixed_1to1_every_turn: WORKLOAD_RATIO=1:1 TURNS_PER_SUMMARY=1
+    mixed_1to10_every_turn: WORKLOAD_RATIO=1:10 TURNS_PER_SUMMARY=1
+    mixed_1to1_every_10_turns: WORKLOAD_RATIO=1:1 TURNS_PER_SUMMARY=10
+    mixed_1to10_every_10_turns: WORKLOAD_RATIO=1:10 TURNS_PER_SUMMARY=10
+
+[stats]
+use_prometheus_metrics = true

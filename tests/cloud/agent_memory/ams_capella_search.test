@@ -1,0 +1,20 @@
+[test_case]
+test = perfrunner.tests.agent_memory.AgentMemoryTest
+
+[showfast]
+title = Agent Memory semantic search, relevant_k 10
+component = aiservices
+category = agentmemory
+sub_category = {provider}
+
+[cluster]
+num_buckets = 0
+
+[perf_agentmemory]
+scenario = 03_search
+driver_env =
+    N_USERS=50
+    RELEVANT_K=10
+
+[stats]
+use_prometheus_metrics = true

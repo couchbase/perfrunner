@@ -71,6 +71,9 @@ class CapellaControlPlaneMetrics(Collector):
     # Mapped onto ``instance`` so these line up with the scraped metrics.
     NODE_LABEL = "couchbaseNode"
 
+    # What the batch endpoint is scoped to, for log messages.
+    RESOURCE_KIND = "cluster"
+
     # Samples per push request: a few requests per phase, no single enormous body.
     PUSH_BATCH_SIZE = 2000
 
@@ -101,6 +104,10 @@ class CapellaControlPlaneMetrics(Collector):
             return None
         return self.rest.hostname_to_cluster_id(self.master_node)
 
+    def resource_id(self) -> Optional[str]:
+        """Id of the resource the curated keys are queried for."""
+        return self.cluster_id
+
     def _batch_url(self, cluster_id: str) -> str:
         return (
             f"{self.rest.dedicated_client.internal_url}"
@@ -109,7 +116,7 @@ class CapellaControlPlaneMetrics(Collector):
             f"/clusters/{cluster_id}/batch_metrics/query_range"
         )
 
-    def _fetch(self, cluster_id: str, start: int, end: int) -> dict:
+    def _fetch(self, resource_id: str, start: int, end: int) -> dict:
         """Return the control plane's ``results`` map for the phase window.
 
         The batch endpoint takes a JSON array of ``{"metricKey": ...}`` objects and
@@ -123,7 +130,7 @@ class CapellaControlPlaneMetrics(Collector):
             # of plain strings is rejected by the control plane with a 500, not a 422.
             "inputMetricSet": json.dumps([{"metricKey": metric} for metric in self.METRICS]),
         }
-        url = self._batch_url(cluster_id)
+        url = self._batch_url(resource_id)
         backoff = self.FETCH_BACKOFF
         deadline = time.monotonic() + self.FETCH_BUDGET
 
@@ -170,12 +177,21 @@ class CapellaControlPlaneMetrics(Collector):
 
         return {}
 
+    def _series_server(self, series_labels: dict) -> Optional[str]:
+        # A cluster-wide series carries no node label and is pushed without one.
+        return series_labels.get(self.NODE_LABEL)
+
+    def _series_labels(self, series_labels: dict) -> dict:
+        """Labels a series keeps besides ``instance``: none for the cluster keys."""
+        return {}
+
     def _rows_for(self, metric: str, series: list) -> list:
         """Turn one metric's matrix result into store rows."""
         rows = []
         for entry in series:
-            # A cluster-wide series carries no node label and is pushed without one.
-            server = (entry.get("metric") or {}).get(self.NODE_LABEL)
+            series_labels = entry.get("metric") or {}
+            server = self._series_server(series_labels)
+            labels = self._series_labels(series_labels)
             for point in entry.get("values") or []:
                 # Prometheus matrix points are [<epoch seconds float>, "<value>"].
                 timestamp, value = point[0], point[1]
@@ -192,6 +208,7 @@ class CapellaControlPlaneMetrics(Collector):
                     "server": server,
                     "collector": self.COLLECTOR,
                     "timestamp": int(float(timestamp) * 1000),
+                    "labels": labels,
                 })
         return rows
 
@@ -211,9 +228,9 @@ class CapellaControlPlaneMetrics(Collector):
             logger.warning(f"{self.COLLECTOR}: no Capella REST helper available, skipping")
             return
 
-        cluster_id = self.cluster_id
-        if not cluster_id:
-            logger.warning(f"{self.COLLECTOR}: no Capella cluster id for {self.master_node}")
+        resource_id = self.resource_id()
+        if not resource_id:
+            logger.warning(f"{self.COLLECTOR}: no Capella {self.RESOURCE_KIND} id to query")
             return
 
         end = int(time.time())
@@ -225,9 +242,9 @@ class CapellaControlPlaneMetrics(Collector):
 
         logger.info(
             f"{self.COLLECTOR}: pulling {len(self.METRICS)} curated metric(s) for "
-            f"cluster {cluster_id} over {end - start}s"
+            f"{self.RESOURCE_KIND} {resource_id} over {end - start}s"
         )
-        results = self._fetch(cluster_id, start, end)
+        results = self._fetch(resource_id, start, end)
 
         rows, empty = [], []
         for key, result in results.items():
@@ -250,3 +267,92 @@ class CapellaControlPlaneMetrics(Collector):
     def sample(self):
         """Never called: this collector is RECONSTRUCT_ONLY and runs no process."""
         raise NotImplementedError
+
+
+class AgentMemoryCapellaMetrics(CapellaControlPlaneMetrics):
+    """Pull a managed Agent Memory Server's curated metrics for the phase window."""
+
+    COLLECTOR = "agentmemory_capella_metrics"
+    COLLECTOR_FLAG = "agentmemory_capella_metrics"
+
+    RESOURCE_TYPE = "agentmemory"
+    RESOURCE_KIND = "Agent Memory Server"
+
+    METRICS = (
+        "agentmemory_request_duration_seconds",
+        "agentmemory_embedding_generation_duration_seconds",
+        "agentmemory_context_generation_duration_seconds",
+        "agentmemory_queue_wait_time_seconds",
+        "agentmemory_async_batch_process_duration_seconds",
+        # P95 over 5 minutes, by block type
+        "agentmemory_tokens_per_block",
+        # Counters
+        "agentmemory_requests_total",
+        "agentmemory_api_errors_total",
+        "agentmemory_blocks_added_total",
+        "agentmemory_embedding_failures_total",
+        "agentmemory_context_generation_failures_total",
+        "agentmemory_async_batch_process_outcomes_total",
+        # Deployment-wide gauges, where agentmemory_stats sees one node per sample
+        "agentmemory_cluster_live_node_count",
+        "agentmemory_async_batch_queue_size",
+        "agentmemory_config_queue_max_size",
+        "agentmemory_rate_budget_available_requests",
+        "agentmemory_rate_budget_available_tokens",
+        "agentmemory_rate_budget_max_requests",
+        "agentmemory_rate_budget_max_tokens",
+        # Health, 1 = healthy
+        "agentmemory_health_check_status",
+        "agentmemory_health_check_status_dispatcher",
+        "agentmemory_health_check_status_async_loop",
+        "agentmemory_health_check_status_couchbase",
+        "agentmemory_health_check_status_models",
+    )
+
+    # The latency keys hold one quantile, not a histogram: named for it
+    METRIC_RENAMES = {
+        "agentmemory_request_duration_seconds": "agentmemory_request_duration_p99_seconds",
+        "agentmemory_embedding_generation_duration_seconds":
+            "agentmemory_embedding_generation_duration_p99_seconds",
+        "agentmemory_context_generation_duration_seconds":
+            "agentmemory_context_generation_duration_p99_seconds",
+        "agentmemory_queue_wait_time_seconds": "agentmemory_queue_wait_time_p99_seconds",
+        "agentmemory_async_batch_process_duration_seconds":
+            "agentmemory_async_batch_process_duration_p99_seconds",
+        "agentmemory_tokens_per_block": "agentmemory_tokens_per_block_p95",
+    }
+
+    # The dimensions the curated queries group by; any other label on a series is dropped
+    SERIES_LABELS = (
+        "endpoint", "status_code", "model", "error_type", "type", "block_type", "result",
+    )
+
+    @classmethod
+    def create_instances(cls, test, cluster_map: dict) -> list:
+        # One deployment, one collector, whatever the number of clusters
+        settings = CbAgentSettings(test)
+        settings.cluster = next(iter(cluster_map), f"{test.cluster_spec.name}_agentmemory")
+        settings.master_node = None
+        return [cls(settings, test)]
+
+    def __init__(self, settings: CbAgentSettings, test=None):
+        super().__init__(settings, test)
+        self.ams_id = test.ams_id
+
+    def resource_id(self) -> Optional[str]:
+        return self.ams_id
+
+    def _batch_url(self, resource_id: str) -> str:
+        return (
+            f"{self.rest.dedicated_client.internal_url}"
+            f"/v2/organizations/{self.rest.tenant_id}"
+            f"/resourcetype/{self.RESOURCE_TYPE}/resourceid/{resource_id}"
+            f"/batch_metrics/query_range"
+        )
+
+    def _series_server(self, series_labels: dict) -> Optional[str]:
+        # Deployment-wide series, stored under the deployment as agentmemory_stats does
+        return self.ams_id
+
+    def _series_labels(self, series_labels: dict) -> dict:
+        return {k: v for k, v in series_labels.items() if k in self.SERIES_LABELS}

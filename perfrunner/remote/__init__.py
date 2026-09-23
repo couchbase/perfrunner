@@ -697,8 +697,60 @@ class Remote:
             if not r.return_code:
                 get("results/*.json", local_path="ai_bench/results/")
 
+    PERF_AGENTMEMORY_PYTHON = "3.11.8"
+
     @all_clients
-    def update_pyenv_and_install_python(self, py_version: str = None):
+    def build_perf_agentmemory_on_clients(self, worker_home: str):
+        """Build the perf-agentmemory driver venv and install k6 on every client."""
+        logger.info("Building perf-agentmemory driver venv + k6")
+        with cd(worker_home), cd("perf-agentmemory"):
+            run(f"echo {self.PERF_AGENTMEMORY_PYTHON} > .python-version")
+            run("test -d .venv || python3 -m venv .venv")
+            run(".venv/bin/pip install --quiet --upgrade pip")
+            run(".venv/bin/pip install --quiet -r requirements.txt")
+            self._install_k6()
+
+    @all_clients
+    def clean_perf_agentmemory_clients(self):
+        """Best effort: kill driver processes left behind by a crashed previous run."""
+        self._kill_by_pattern(r"k6 run|perf-agentmemory/run\.sh")
+
+    @all_clients
+    def clean_perf_agentmemory_results(self, worker_home: str):
+        """Remove the previous driver run's results pointer from every client."""
+        with cd(worker_home):
+            run("rm -f perf-agentmemory/results/latest", warn_only=True, quiet=True)
+
+    def get_perf_agentmemory_result_files(self, host: str, worker_home: str, local_path: str):
+        """Fetch the latest driver run's result files from one client.
+
+        Explicit filename whitelist, each stat-guarded, so a file a scenario does
+        not produce is skipped silently.
+        """
+        result_files = (
+            "k6_summary.json",
+            "k6_summary_native.json",
+            "run_config.json",
+            "report.md",
+            "k6_stdout.log",
+            "metrics_timeseries.csv",
+            "k6_raw.csv.gz",
+        )
+        try:
+            with settings(host_string=host):
+                with cd(worker_home), cd("perf-agentmemory"):
+                    for result_file in result_files:
+                        r = run(f"stat results/latest/{result_file}", quiet=True, warn_only=True)
+                        if not r.return_code:
+                            get(f"results/latest/{result_file}", local_path=local_path)
+                    r = run("stat perf_agentmemory.log", quiet=True, warn_only=True)
+                    if not r.return_code:
+                        get("perf_agentmemory.log", local_path=local_path)
+        except Exception as e:
+            logger.warning(f"Could not fetch perf-agentmemory results from {host}: {e}")
+
+    @all_clients
+    def update_pyenv_and_install_python(self, py_version: Optional[str] = None):
         """Update pyenv and maybe install another python version if provided."""
         logger.info("Updating pyenv ...")
         with cd("/root/.pyenv/"):

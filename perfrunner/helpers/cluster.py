@@ -1299,6 +1299,11 @@ class CapellaClusterManager(ClusterManagerBase):
         self.supports_vbuckets_update = self.server_info.build_tuple > (8, 0, 0, 0)
 
     def create_buckets(self):
+        if not self.test_config.cluster.num_buckets:
+            # e.g. Agent Memory tests, whose deployer creates the bucket it needs
+            logger.info("No buckets requested by the test config, skipping bucket creation")
+            return
+
         mem_quota = self.test_config.cluster.mem_quota
 
         if not mem_quota:
@@ -1389,7 +1394,9 @@ class CapellaClusterManager(ClusterManagerBase):
 
     def capella_allow_client_ips(self):
         if self.cluster_spec.infrastructure_settings.get("peering_connection", None) is None:
-            self.rest.add_allowed_ips_all_clusters(self.cluster_spec.client_ips)
+            # A spec without [clients] (e.g. a --capella-only local run) has nothing to allow
+            if client_ips := self.cluster_spec.client_ips:
+                self.rest.add_allowed_ips_all_clusters(client_ips)
 
     def open_capella_cluster_ports(self, port_ranges: Iterable[SGPortRange]):
         if self.cluster_spec.capella_infrastructure:

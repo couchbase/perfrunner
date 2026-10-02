@@ -1,0 +1,40 @@
+[test_case]
+test = perfrunner.tests.fusion.FusionScenarioKVTest
+
+[scenario]
+phases =
+  setup,
+  pre, rebalance, post
+
+[scenario:setup]
+type = procedure
+procedure = fusion_setup_and_load
+overwrite = true
+stats = false
+
+[scenario:pre]
+type = access
+stats = true
+stats_label = pre
+
+[scenario:rebalance]
+type = rebalance
+rebalance = reb
+stats = true
+stats_label = during
+
+[scenario:post]
+type = access
+stats = true
+stats_label = post
+
+[scenario_kpis]
+reporters = rebalance_time, kv_throughput
+
+[kpi:rebalance_time]
+type = rebalance_time
+phases = rebalance
+
+[kpi:kv_throughput]
+type = kv_throughput
+segments = pre, post

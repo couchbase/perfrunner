@@ -4190,6 +4190,33 @@ class SDKTestingSettings:
         return str(self.__dict__)
 
 
+class FusionSettings:
+    SYNC_TIMEOUT_SECS = 3600
+    MIGRATION_TIMEOUT_SECS = 3600 * 24
+
+    NUM_MIGRATOR_THREADS = 4
+    MIGRATION_RATE_LIMIT_BYTES_PER_SEC = 1024 * 1024 * 75
+
+    def __init__(self, options: dict):
+        self.sync_timeout_secs = int(options.get("sync_timeout_secs", self.SYNC_TIMEOUT_SECS))
+        self.migration_timeout_secs = int(
+            options.get("migration_timeout_secs", self.MIGRATION_TIMEOUT_SECS)
+        )
+
+        # These only apply for when we are waiting for background migration to finish
+        self.num_migrator_threads = int(
+            options.get("num_migrator_threads", self.NUM_MIGRATOR_THREADS)
+        )
+        self.migration_rate_limit_bytes_per_sec = int(
+            options.get(
+                "migration_rate_limit_bytes_per_sec", self.MIGRATION_RATE_LIMIT_BYTES_PER_SEC
+            )
+        )
+
+    def __str__(self) -> str:
+        return str(self.__dict__)
+
+
 class ClientSettings:
 
     LIBCOUCHBASE = None
@@ -5809,6 +5836,11 @@ class TestConfig(Config):
     def capella_alert_settings(self) -> CapellaAlertSettings:
         options = self._get_options_as_dict("alerts")
         return CapellaAlertSettings(options)
+
+    @property
+    def fusion_settings(self) -> FusionSettings:
+        options = self._get_options_as_dict('fusion')
+        return FusionSettings(options)
 
 
 class TargetSettings:

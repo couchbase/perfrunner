@@ -316,6 +316,11 @@ class DefaultRestHelper(RestBase):
 
         return self.get(url=api).json()
 
+    def trigger_fusion_sync(self, host: str):
+        logger.info(f"Triggering fusion sync on {host}")
+        api = self._get_api_url(host=host, path="controller/fusion/syncLogStore")
+        self.post(url=api)
+
     def set_index_settings(self, host: str, settings: dict):
         api = self._get_api_url(
             host=host, path="settings", plain_port=INDEXING_PORT, ssl_port=INDEXING_PORT_SSL
@@ -924,8 +929,8 @@ class DefaultRestHelper(RestBase):
         return r['otpNode']
 
     def set_internal_settings(self, host: str, data: dict):
-        logger.info(f"Updating internal settings: {data}")
-        url = self._get_api_url(host=host, path='internalSettings')
+        logger.info(f"Updating internal settings: {pretty_dict(data)}")
+        url = self._get_api_url(host=host, path="internalSettings")
         self.post(url=url, data=data)
 
     def get_internal_settings(self, host: str) -> dict:
@@ -2238,6 +2243,14 @@ class DefaultRestHelper(RestBase):
         url = self._get_api_url(host=host, path="controller/startLogsCollection")
         resp = self.post(url=url, data=data)
         resp.raise_for_status()
+
+    def get_fusion_num_logs_mounted(self, host: str) -> dict:
+        api = "pools/default/stats/range/kv_ep_fusion_num_logs_mounted?start=-1&step=1"
+        return self.get(url=self._get_api_url(host=host, path=api)).json()
+
+    def get_fusion_num_logs_migrated(self, host: str) -> dict:
+        api = "pools/default/stats/range/kv_ep_fusion_logs_migrated?start=-1&step=1"
+        return self.get(url=self._get_api_url(host=host, path=api)).json()
 
 
 class KubernetesRestHelper(DefaultRestHelper):

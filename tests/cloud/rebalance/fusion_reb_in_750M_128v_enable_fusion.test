@@ -1,0 +1,51 @@
+[test_case]
+scenario = scenarios/rebalance/enable_fusion_under_bg_access.scenario
+
+[showfast]
+title = Fusion scenario (3->6), 1 bucket x 750M x 1KB, 8K ops/sec (80/20 R/W), 128 vbuckets
+component = rebcloud
+category = kv
+sub_category = {provider}
+
+[cluster]
+mem_quota = 9250
+initial_nodes = 12
+num_buckets = 1
+num_vbuckets = 128
+enable_n2n_encryption = all
+show_cp_version = true
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[load]
+items = 750000000
+items_tolerance_percent = 1
+size = 1024
+workers = 192
+key_fmtr = hex
+doc_gen = incompressible
+ssl_mode = capella
+
+[extra_access]
+run_extra_access = true
+
+[access]
+creates = 0
+reads = 80
+updates = 20
+deletes = 0
+items = 750000000
+workers = 96
+ssl_mode = capella
+
+[access:bg_8k]
+throughput = 8000
+
+[rebalance:down_to_3]
+nodes_after = 3
+rebalance_timeout = 18000
+
+[rebalance:up_to_6]
+nodes_after = 6

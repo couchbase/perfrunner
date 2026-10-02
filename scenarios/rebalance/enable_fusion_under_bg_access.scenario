@@ -1,0 +1,57 @@
+[test_case]
+test = perfrunner.tests.fusion.FusionScenarioKVTest
+
+[scenario]
+phases =
+  setup, scale_down_3,
+  start_8k, enable_fusion, wait_5m, scale_up_6, stop_8k
+
+[scenario:setup]
+type = procedure
+procedure = fusion_setup_and_load
+overwrite = true
+stats = false
+
+[scenario:scale_down_3]
+type = rebalance
+rebalance = down_to_3
+
+[scenario:start_8k]
+type = access_bg
+workload = bg_8k
+stats = true
+stats_label = bg_8k_enable_fusion
+
+[scenario:enable_fusion]
+type = enable_fusion
+stats = true
+stats_label = bg_8k_enable_fusion
+
+[scenario:wait_5m]
+type = wait
+time = 300
+stats = true
+stats_label = bg_8k_scale_up
+
+[scenario:scale_up_6]
+type = rebalance
+rebalance = up_to_6
+stats = true
+stats_label = bg_8k_scale_up
+
+[scenario:stop_8k]
+type = stop_workload
+time = 300
+stats = true
+stats_label = bg_8k_scale_up
+
+[scenario_kpis]
+reporters = fusion_enable_time, rebalance_time
+
+[kpi:fusion_enable_time]
+type = fusion_enable_time
+phases = enable_fusion
+
+[kpi:rebalance_time]
+type = rebalance_time
+phases = scale_up_6

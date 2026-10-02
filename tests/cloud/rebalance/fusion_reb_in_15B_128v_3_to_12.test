@@ -1,0 +1,56 @@
+[test_case]
+scenario = scenarios/rebalance/rebalance_under_bg_access.scenario
+
+[showfast]
+title = Rebalance-in (min), 3 -> 12, 1 bucket x 15B x 1KB, 8K ops/sec (90/10 R/W), 10%% cache miss rate, 128 vbuckets
+component = rebcloud
+category = kv
+sub_category = {provider}
+
+[cluster]
+initial_nodes = 3
+num_buckets = 1
+num_vbuckets = 128
+enable_cpu_cores = false
+ui_http = disabled
+enable_n2n_encryption = all
+enable_fusion = true
+show_cp_version = true
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[load]
+items = 15000000000
+items_tolerance_percent = 1
+size = 1024
+workers = 100
+key_fmtr = hex
+doc_gen = incompressible
+ssl_mode = capella
+
+[hot_load]
+items = 15000000000
+workers = 40
+working_set = 5
+ssl_mode = capella
+
+[rebalance:reb]
+nodes_after = 12
+rebalance_timeout = 180000
+
+[access]
+creates = 0
+reads = 90
+updates = 10
+deletes = 0
+items = 15000000000
+workers = 20
+working_set = 5
+working_set_access = 90
+ssl_mode = capella
+latency_percentiles = 99,99.9
+
+[access:bg]
+throughput = 8000

@@ -1,0 +1,41 @@
+[test_case]
+test = perfrunner.tests.fusion.FusionScenarioKVTest
+
+[scenario]
+phases =
+  setup,
+  start_bg, rebalance, stop_bg
+
+[scenario:setup]
+type = procedure
+procedure = fusion_setup_and_load
+stats = false
+
+[scenario:start_bg]
+type = access_bg
+workload = bg
+stats = true
+stats_label = bg
+
+[scenario:rebalance]
+type = rebalance
+rebalance = reb
+stats = true
+stats_label = bg
+
+[scenario:stop_bg]
+type = stop_workload
+stats = true
+stats_label = bg
+
+[scenario_kpis]
+reporters = rebalance_time, kv_latency
+
+[kpi:rebalance_time]
+type = rebalance_time
+phases = rebalance
+
+[kpi:kv_latency]
+type = kv_latency
+segments = bg
+windows = before,during,after

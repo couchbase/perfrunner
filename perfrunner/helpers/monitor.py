@@ -2255,7 +2255,7 @@ class Monitor:
 
             is_running, progress = self.rest.get_job_status(host, job_type="scale")
 
-            if not progress:
+            if progress is None:
                 continue
 
             is_started = True
@@ -2555,3 +2555,91 @@ class Monitor:
             f"Timed out after {timeout_secs} seconds waiting for Fusion state for {host} to reach "
             f"'{target_state}'"
         )
+
+    def wait_for_fusion_sync_complete(self, host: str, timeout_secs: int):
+        logger.info(f"Waiting for Fusion sync completion for {host}")
+        stat_name = "snapshotPendingBytes"
+
+        t0 = time.time()
+        while time.time() - t0 < timeout_secs:
+            try:
+                status = self.rest.get_fusion_status(host)
+                nodes = status.get("nodes", {})
+
+                node_summaries = []
+                pending_total = 0
+                for node, node_data in nodes.items():
+                    node_summaries.append(f"{node}:")
+                    buckets = node_data.get("buckets", {})
+                    for bucket, bucket_data in buckets.items():
+                        pending = int(bucket_data.get(stat_name, 0))
+                        pending_total += pending
+                        node_summaries.append(f"\t{stat_name} ({bucket}): {pending}")
+
+                logger.info(
+                    f"Fusion {stat_name} total: {pending_total}\n" + "\n".join(node_summaries)
+                )
+
+                if pending_total == 0:
+                    logger.info(f"Fusion sync completed for {host}")
+                    return
+            except Exception as ex:
+                logger.warning(f"Fusion status check failed: {ex}")
+
+            time.sleep(self.MONITORING_DELAY * 6)
+
+        logger.interrupt(f"Fusion sync wait timed out after {timeout_secs} seconds")
+
+    @staticmethod
+    def _migration_percentage(migrated: int, mounted: int) -> str:
+        """Format a migrated/mounted ratio, tolerating a zero denominator."""
+        if not mounted:
+            return "n/a"
+        return f"{(migrated / mounted) * 100:.2f}%"
+
+    def wait_for_fusion_background_migration(self, host: str, timeout_secs: int):
+        logger.info(f"Waiting for Fusion background migration to complete for {host}")
+
+        t0 = time.time()
+        while time.time() - t0 < timeout_secs:
+            try:
+                logs_mounted_stats = self.rest.get_fusion_num_logs_mounted(host)
+                logs_migrated_stats = self.rest.get_fusion_num_logs_migrated(host)
+                stats_per_node = {}
+
+                for raw_stats, stat_name in [
+                    (logs_mounted_stats, "mounted"),
+                    (logs_migrated_stats, "migrated"),
+                ]:
+                    for metric in raw_stats["data"]:
+                        node = metric["metric"]["nodes"][0].split(":")[0]
+                        value = int(metric["values"][-1][-1])
+                        node_stats = stats_per_node.setdefault(node, {"mounted": 0, "migrated": 0})
+                        node_stats[stat_name] += value
+
+                node_summaries = []
+                mounted_total, migrated_total = 0, 0
+                for node, node_stats in stats_per_node.items():
+                    mounted, migrated = node_stats["mounted"], node_stats["migrated"]
+                    mounted_total += mounted
+                    migrated_total += migrated
+                    node_summaries.append(
+                        f"logs migrated ({node}): {migrated} / {mounted} "
+                        f"({self._migration_percentage(migrated, mounted)})"
+                    )
+
+                logger.info(
+                    f"Fusion logs migrated total: {migrated_total} / {mounted_total} "
+                    f"({self._migration_percentage(migrated_total, mounted_total)})\n"
+                    + "\n".join(node_summaries)
+                )
+
+                if (mounted_total - migrated_total) == 0:
+                    logger.info(f"Fusion background migration completed for {host}")
+                    return
+            except Exception as ex:
+                logger.warning(f"Failed to get Fusion migration stats: {ex}")
+
+            time.sleep(self.MONITORING_DELAY * 6)
+
+        logger.interrupt(f"Fusion background migration wait timed out after {timeout_secs} seconds")

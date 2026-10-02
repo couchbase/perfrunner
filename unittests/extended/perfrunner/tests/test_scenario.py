@@ -396,14 +396,22 @@ workload = none
             [call.access_bg("bg_1k", ANY), call.stop_all()],
         )
 
-    def test_debug_configs_build_a_plan_without_diagnostics(self):
-        paths = sorted(Path("tests").glob("scenario_debug_*.test"))
-        self.assertTrue(paths, "No scenario debug configs found; this test is now vacuous")
+    def test_scenario_configs_build_a_plan_without_diagnostics(self):
+        # Registers the Fusion commands, procedures and reporters.
+        import perfrunner.tests.fusion  # noqa: F401
 
-        for path in paths:
-            with self.subTest(config=path.name):
+        # A config may take its scenario from a scenario file, so select by the merged settings.
+        configs = []
+        for path in sorted(Path("tests").rglob("*.test")):
+            if "scenario" in path.read_text():
                 test_config = TestConfig()
                 test_config.parse(str(path))
+                if test_config.scenario_settings:
+                    configs.append((path, test_config))
+        self.assertTrue(configs, "No scenario configs found; this test is now vacuous")
+
+        for path, test_config in configs:
+            with self.subTest(config=str(path)):
                 plan, diagnostics = build_plan(test_config)
 
                 self.assertEqual(diagnostics, PlanDiagnostics())

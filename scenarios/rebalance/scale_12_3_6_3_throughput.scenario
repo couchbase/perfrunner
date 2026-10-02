@@ -1,0 +1,76 @@
+[test_case]
+test = perfrunner.tests.fusion.FusionScenarioKVTest
+
+[scenario]
+phases =
+  setup, setup_scale_down_3,
+  wait_for_bg_migration,
+  max_ops_before_scale_up,
+  wait_for_persistence,
+  scale_up_6, generate_frag,
+  max_ops_after_scale_up,
+  wait_for_persistence,
+  wait_for_bg_migration,
+  scale_down_3, generate_frag,
+  max_ops_after_scale_down
+
+[scenario:setup]
+type = procedure
+procedure = fusion_setup_and_load
+overwrite = true
+stats = false
+
+[scenario:setup_scale_down_3]
+type = procedure
+procedure = kv_fbr_rebalance
+rebalance = down_to_3
+
+[scenario:wait_for_bg_migration]
+type = wait_for_background_migration
+
+[scenario:max_ops_before_scale_up]
+type = access
+title = before scale-up (3 nodes)
+stats = true
+
+[scenario:wait_for_persistence]
+type = wait_for_persistence
+
+[scenario:scale_up_6]
+type = rebalance
+title = scale-up 3 -> 6 nodes
+rebalance = up_to_6
+stats = true
+
+[scenario:generate_frag]
+type = overwrite
+
+[scenario:max_ops_after_scale_up]
+type = access
+title = after scale-up (6 nodes)
+stats = true
+
+[scenario:scale_down_3]
+type = rebalance
+title = scale-down 6 -> 3 nodes
+rebalance = down_to_3
+stats = true
+
+[scenario:max_ops_after_scale_down]
+type = access
+title = after scale-down (3 nodes)
+stats = true
+
+[scenario_kpis]
+reporters = rebalance_time, kv_throughput
+
+[kpi:rebalance_time]
+type = rebalance_time
+phases = scale_up_6, scale_down_3
+category = scaling
+
+[kpi:kv_throughput]
+type = kv_throughput
+category = throughput
+statistics = avg
+segments = max_ops_before_scale_up, max_ops_after_scale_up, max_ops_after_scale_down

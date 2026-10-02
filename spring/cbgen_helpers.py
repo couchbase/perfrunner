@@ -240,7 +240,14 @@ def cluster_args(
     timeouts = {"kv_timeout": timedelta(seconds=kv_timeout)}
     if query_timeout:
         timeouts["query_timeout"] = timedelta(seconds=query_timeout)
-    extra = {} if enable_tracing is None else {"enable_tracing": enable_tracing}
+
+    extra = {
+        # For large capella clusters with many spring workers starting at once, systemd-resolved
+        # can get overwhelmed and DNS SRV resolution can exceed default 250ms timeout
+        "dns_srv_timeout": timedelta(seconds=10)
+    }
+    if enable_tracing is not None:
+        extra["enable_tracing"] = enable_tracing
 
     host = kwargs.get("host", "localhost")
     connection_string = f"{scheme}://{host}?{parse.urlencode(connstr_params)}"

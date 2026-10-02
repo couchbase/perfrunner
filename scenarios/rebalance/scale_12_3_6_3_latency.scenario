@@ -1,0 +1,89 @@
+[test_case]
+test = perfrunner.tests.fusion.FusionScenarioKVTest
+
+[scenario]
+phases =
+  setup, setup_scale_down_3,
+  wait_for_bg_migration,
+  start_8k, scale_up_6, stop_8k_a, wait_for_bg_migration, generate_frag,
+  switch_16k,
+  switch_8k, scale_down_3_b, stop_8k_b
+
+[scenario:setup]
+type = procedure
+procedure = fusion_setup_and_load
+overwrite = true
+stats = false
+
+[scenario:setup_scale_down_3]
+type = procedure
+procedure = kv_fbr_rebalance
+rebalance = down_to_3
+
+[scenario:wait_for_bg_migration]
+type = wait_for_background_migration
+
+[scenario:start_8k]
+type = access_bg
+workload = bg_8k
+time = 3600
+stats = true
+stats_label = bg_8k_scale_up
+
+[scenario:scale_up_6]
+type = rebalance
+title = scale-up 3 -> 6 nodes
+rebalance = up_to_6
+stats = true
+stats_label = bg_8k_scale_up
+
+[scenario:stop_8k_a]
+type = stop_workload
+time = 3600
+stats = true
+stats_label = bg_8k_scale_up
+
+[scenario:generate_frag]
+type = overwrite
+
+[scenario:switch_16k]
+type = access
+workload = bg_16k
+stats = true
+stats_label = bg_16k
+
+[scenario:switch_8k]
+type = access_bg
+workload = bg_8k
+time = 3600
+stats = true
+stats_label = bg_8k_scale_down
+
+[scenario:scale_down_3_b]
+type = rebalance
+title = scale-down 6 -> 3 nodes
+rebalance = down_to_3
+stats = true
+stats_label = bg_8k_scale_down
+
+[scenario:stop_8k_b]
+type = stop_workload
+time = 3600
+stats = true
+stats_label = bg_8k_scale_down
+
+[scenario_kpis]
+reporters = rebalance_time, kv_latency
+
+[kpi:rebalance_time]
+type = rebalance_time
+phases = scale_up_6, scale_down_3_b
+category = scaling
+
+[kpi:kv_latency]
+type = kv_latency
+category = latency
+segments = bg_8k_scale_up, bg_8k_scale_down
+windows = before,during,after
+operations = get,set
+statistics = 99, 50

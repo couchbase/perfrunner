@@ -236,7 +236,7 @@ def get_capella_cluster_logs(rest: RestType, s3_bucket_name: str):
     for master in rest.cluster_spec.masters:
         rest.start_log_collection(master, upload_host=f"https://{upload_host}/")
 
-    timeout_secs = 600
+    timeout_secs = 1200
     interval_secs = 30
     clusters_remaining = list(zip(rest.cluster_spec.capella_cluster_ids, rest.cluster_spec.masters))
     successful_tasks = []

@@ -1,0 +1,57 @@
+[test_case]
+scenario = scenarios/rebalance/scale_12_3_6_3_throughput.scenario
+
+[showfast]
+title = Fusion DISABLED (FBR rebalance), 1 bucket x 7.5B x 1KB, 80/20 R/W, Uniform distribution, 128 vbuckets
+component = fusioncloud
+sub_category = {provider}
+orderby = 10{index:02d}2
+
+[cluster]
+initial_nodes = 12
+num_buckets = 1
+num_vbuckets = 128
+enable_n2n_encryption = all
+enable_fusion = false
+show_cp_version = true
+
+[bucket]
+eviction_policy = fullEviction
+backend_storage = magma
+
+[fusion]
+migration_rate_limit_bytes_per_sec = 1000000000
+num_migrator_threads = 32
+
+[load]
+items = 7500000000
+items_tolerance_percent = 1
+size = 1024
+workers = 256
+key_fmtr = hex
+doc_gen = incompressible
+ssl_mode = capella
+
+[extra_access]
+run_extra_access = true
+
+[access]
+creates = 0
+reads = 80
+updates = 20
+deletes = 0
+items = 7500000000
+workers = 256
+ssl_mode = capella
+time = 3600
+
+[rebalance:down_to_3]
+nodes_after = 3
+rebalance_timeout = 172800
+
+[rebalance:up_to_6]
+nodes_after = 6
+rebalance_timeout = 172800
+
+[kpi:rebalance_time]
+title = Fusion DISABLED (FBR rebalance), 1 bucket x 7.5B x 1KB, no client load, Uniform distribution, 128 vbuckets

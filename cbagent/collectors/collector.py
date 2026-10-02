@@ -337,7 +337,7 @@ class CouchbaseCollector(Collector):
     def _check_node(self, node):
         try:
             s = socket.socket()
-            s.connect((node, 8091))
+            s.connect((node, 8091 if not self.n2n_enabled else 18091))
         except OSError:
             return False
         else:

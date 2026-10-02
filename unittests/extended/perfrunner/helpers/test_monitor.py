@@ -132,3 +132,92 @@ class WaitForMagmaDataCompactionsTest(TestCase):
         with self.assertRaises(SystemExit):
             self.monitor.wait_for_magma_data_compactions("host", "bucket-1")
         self.assertGreaterEqual(self.clock.now, Monitor.MAGMA_COMPACTION_TIMEOUT_SECS)
+
+
+class FakeScaleRest:
+    """Serves one (is_running, progress) per poll of a Capella scale job; the last one repeats."""
+
+    def __init__(self, polls: list[tuple]):
+        self.polls = polls
+
+    def get_job_status(self, host: str, job_type: str) -> tuple:
+        return self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+
+
+class WaitForRebalanceToCompleteTest(TestCase):
+    """A Capella rebalance fails after `rebalance_timeout` without progress, not on total time."""
+
+    def setUp(self):
+        self.clock = FakeClock()
+        patcher = patch("perfrunner.helpers.monitor.time", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.monitor = Monitor.__new__(Monitor)
+        self.monitor.rebalance_timeout = 3600
+        self.monitor.wait_for_cluster_balanced = lambda host, timeout_secs: None
+
+    def test_a_slow_rebalance_that_keeps_progressing_completes(self):
+        # 1 % more every minute for 100 minutes, well past rebalance_timeout
+        polls_per_minute = 60 // Monitor.MONITORING_DELAY
+        polls = [(True, minute) for minute in range(100) for _ in range(polls_per_minute)]
+        self.monitor.rest = FakeScaleRest(polls + [(False, None)])
+        self.monitor.wait_for_rebalance_to_complete("host")
+        self.assertGreater(self.clock.now, self.monitor.rebalance_timeout)
+
+    def test_a_rebalance_without_progress_is_hung(self):
+        self.monitor.rest = FakeScaleRest([(True, 40)])
+        with self.assertRaises(SystemExit):
+            self.monitor.wait_for_rebalance_to_complete("host")
+        self.assertLess(self.clock.now, 2 * self.monitor.rebalance_timeout)
+
+    def test_progress_zero_counts_as_started(self):
+        self.monitor.rest = FakeScaleRest([(True, 0), (False, None)])
+        self.monitor.wait_for_rebalance_to_complete("host")
+        self.assertEqual(self.clock.now, 2 * Monitor.MONITORING_DELAY)
+
+
+class FakeMigrationRest:
+    """Serves per-node Fusion (mounted, migrated) log counts; a node may report only one stat."""
+
+    def __init__(self, mounted: dict[str, int], migrated: dict[str, int]):
+        self.mounted, self.migrated = mounted, migrated
+
+    @staticmethod
+    def _stats(values: dict[str, int]) -> dict:
+        return {
+            "data": [
+                {"metric": {"nodes": [f"{node}:8091"]}, "values": [[0, str(value)]]}
+                for node, value in values.items()
+            ]
+        }
+
+    def get_fusion_num_logs_mounted(self, host: str) -> dict:
+        return self._stats(self.mounted)
+
+    def get_fusion_num_logs_migrated(self, host: str) -> dict:
+        return self._stats(self.migrated)
+
+
+class WaitForFusionBackgroundMigrationTest(TestCase):
+    """Nodes with no mounted logs, or reporting only one stat, do not stop the wait finishing."""
+
+    def setUp(self):
+        self.clock = FakeClock()
+        patcher = patch("perfrunner.helpers.monitor.time", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.monitor = Monitor.__new__(Monitor)
+
+    def test_completes_when_a_node_has_no_mounted_logs(self):
+        self.monitor.rest = FakeMigrationRest({"a": 0, "b": 10}, {"a": 0, "b": 10})
+        self.monitor.wait_for_fusion_background_migration("host", timeout_secs=600)
+        self.assertLess(self.clock.now, 600)
+
+    def test_completes_when_a_node_reports_only_mounted_logs(self):
+        self.monitor.rest = FakeMigrationRest({"a": 0, "b": 10}, {"b": 10})
+        self.monitor.wait_for_fusion_background_migration("host", timeout_secs=600)
+        self.assertLess(self.clock.now, 600)
+
+    def test_migration_percentage_tolerates_zero_mounted(self):
+        self.assertEqual(Monitor._migration_percentage(0, 0), "n/a")
+        self.assertEqual(Monitor._migration_percentage(1, 4), "25.00%")

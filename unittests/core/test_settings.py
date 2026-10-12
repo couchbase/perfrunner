@@ -22,10 +22,28 @@ class SettingsTest(TestCase):
             cluster_spec = ClusterSpec()
             cluster_spec.parse(file_name, override=None)
 
-    def test_override(self):
-        test_config = TestConfig()
-        test_config.parse("tests/query_lat_20M_basic.test", override=["cluster.mem_quota.5555"])
-        self.assertEqual(test_config.cluster.mem_quota, 5555)
+    def test_override_rejoins_quoted_values_split_by_shell(self):
+        for override, expected in (
+            (['access.opt."a', "b", 'c"'], "a b c"),
+            (["access.opt.\"don't", 'stop"'], "don't stop"),
+        ):
+            with self.subTest(override=override):
+                test_config = TestConfig()
+                test_config.parse(
+                    "tests/query_lat_20M_basic.test",
+                    override=[*override, "cluster.mem_quota.5555"],
+                )
+                self.assertEqual(test_config.config.get("access", "opt"), expected)
+                self.assertEqual(test_config.cluster.mem_quota, 5555)
+
+    def test_override_unbalanced_quote_interrupts(self):
+        # Used to silently drop the unterminated override and every override after it.
+        for override in (
+            ["sysctl_server.a.b'c"],
+            ["cluster.mem_quota.5555", "sysctl_server.a.b'c", "bucket.replica_number.2"],
+        ):
+            with self.subTest(override=override), self.assertRaises(SystemExit):
+                TestConfig().parse("tests/query_lat_20M_basic.test", override=override)
 
     def test_soe_backup_repo(self):
         for file_name in glob.glob("tests/soe/*.test"):

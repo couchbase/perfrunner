@@ -75,33 +75,43 @@ class Config:
         if override is not None:
             self.override(override)
 
-    def _reinsert_spaces_in_overrides(self, overrides: list[str]) -> list[str]:
-        """Reinsert spaces into overrides that were removed by shell word splitting."""
+    def _rejoin_shell_split_overrides(self, overrides: list[str]) -> list[str]:
+        """Rejoin overrides that shell word splitting broke apart inside quotes.
+
+        Interrupts on an unterminated quote.
+        """
         new_overrides = []
-        quote_stack = []
+        quote_char = None
+        quotes_balanced = True
         current_override = ""
         for arg in overrides:
             for char in arg:
-                if char not in ["'", '"']:
+                if char not in {'"', "'"}:
                     continue
 
-                if quote_stack and char == quote_stack[-1]:
-                    quote_stack.pop()
-                else:
-                    quote_stack.append(char)
+                quote_char = quote_char or char
+                if char == quote_char:
+                    quotes_balanced = not quotes_balanced
 
-            if not quote_stack:
+            if quotes_balanced:
                 new_overrides.append(current_override + arg)
                 current_override = ""
+                quote_char = None
             else:
                 current_override += arg + " "
+
+        if current_override:
+            logger.interrupt(
+                f"Unbalanced <{quote_char}> quotes in one or more overrides: "
+                f"{current_override.rstrip()}"
+            )
 
         return new_overrides
 
     def override(self, overrides: list[str]):
         overrides = [
             [col.strip("'") for col in row]  # csv.reader strips double quotes but not single quotes
-            for row in csv.reader(self._reinsert_spaces_in_overrides(overrides), delimiter=".")
+            for row in csv.reader(self._rejoin_shell_split_overrides(overrides), delimiter=".")
         ]
 
         for section, option, value in overrides:

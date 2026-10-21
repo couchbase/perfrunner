@@ -540,7 +540,9 @@ class PerfTest:
                     self.memcached.reset_stats(server, port, bucket)
 
     def collect_and_log_mctimings(
-        self, operations: Optional[list[str]] = None
+        self,
+        operations: Optional[list[str]] = None,
+        output_file: str = "YCSB/mctimings_histogram.log",
     ) -> dict[str, list[tuple[float, int]]]:
         logger.info("Collecting mctimings histogram data from KV nodes")
         mctimings_data = self.collect_mctimings(operations=operations)
@@ -551,6 +553,7 @@ class PerfTest:
         self.metrics.log_mctimings_histogram(
             mctimings_data,
             bucket_size_us=self.test_config.access_settings.histogram_bucket_size,
+            output_file=output_file,
         )
         return mctimings_data
 

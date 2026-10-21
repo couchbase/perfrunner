@@ -655,7 +655,8 @@ class DefaultClusterManager(ClusterManagerBase):
             for payload in diag_eval_settings.payloads:
                 payload = payload.strip('\'')
                 logger.info(f"Running diag/eval: '{payload}' on {master}")
-                self.rest.run_diag_eval(master, f"{payload}")
+                result = self.rest.run_diag_eval(master, f"{payload}")
+                logger.info(f"diag/eval returned: {result}")
 
         # Some config may be replicated to other nodes asynchronously.
         # Allow configurable delay before restart

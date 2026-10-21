@@ -957,9 +957,9 @@ class DefaultRestHelper(RestBase):
         resp = self.post(url=api, data=params)
         logger.info(f"The resp is: {resp.json()}")
 
-    def run_diag_eval(self, host: str, cmd: str):
+    def run_diag_eval(self, host: str, cmd: str) -> str:
         url = self._get_api_url(host=host, path='diag/eval')
-        self.post(url=url, data=cmd)
+        return self.post(url=url, data=cmd).text
 
     def set_auto_failover(self, host: str, enabled: str, failover_timeouts: list[int],
                           disk_failover_timeout: int):

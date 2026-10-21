@@ -1,0 +1,58 @@
+[test_case]
+test = perfrunner.tests.magma.PillowFightSweepTest
+
+[showfast]
+title = Max ops/sec, cbc-pillowfight, 3 nodes, 97/3 R/W, 1 bucket x 60M x 10KB, 50%% fragmentation, Magma
+component = hidd
+category = ops
+
+[cluster]
+mem_quota = 117760
+initial_nodes = 3
+num_buckets = 1
+enable_cpu_cores = false
+
+[bucket]
+replica_number = 1
+eviction_policy = fullEviction
+backend_storage = magma
+
+[compaction]
+magma_fragmentation_percentage = 50
+
+# 16 Reader threads capped disk reads at ~47K/s per node, well below what the NVMe can serve
+[memcached_global]
+num_reader_threads = 64
+
+[load]
+items = 60000000
+size = 10240
+workers = 128
+workload_instances = 5
+batch_size = 100
+connstr_params = {'ipv6': 'allow', 'enable_tracing': 'false', 'operation_timeout': 30}
+pillowfight_random_body = 1
+overwrite_passes = 1
+
+[access]
+items = 60000000
+updates = 3
+workers = 128
+workload_instances = 5
+batch_size = 100
+iterations = -1
+time = 1800
+pillowfight_rand_space_per_thread = 1
+latency_percentiles = 50,90,99,99.9
+
+[sweep]
+parameter = working_set
+values = 25,50,75,100
+warmup_time = 600
+cooldown = 180
+
+[stats]
+collect_mctimings = true
+
+[clients]
+libcouchbase = 3.3.12

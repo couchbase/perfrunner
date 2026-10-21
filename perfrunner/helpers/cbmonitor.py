@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import importlib.metadata
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Callable, Union
 
 if TYPE_CHECKING:
@@ -38,6 +40,24 @@ def with_stats(method: Callable, *args, **kwargs) -> Union[float, None]:
 
     with agent:
         return method(*args, **kwargs)
+
+
+@contextmanager
+def stats_phase(test: PerfTest, phase_name: str) -> Generator[None, None, None]:
+    """Like with_stats, for a block with a chosen phase name.
+
+    Prometheus KPIs are read by phase name, so a repeated phase (e.g. one access phase per sweep
+    iteration) needs a distinct name each time.
+    """
+    agent = test.collector_agent or CbAgent(test=test, phase=phase_name)
+    if isinstance(agent, PrometheusAgent):
+        agent.set_phase(phase_name)
+        agent.add_custom_collectors(test)
+
+    drain_spring_data_files(test)
+
+    with agent:
+        yield
 
 
 def drain_spring_data_files(test: PerfTest):

@@ -1810,6 +1810,8 @@ class PhaseSettings:
 
     COLLECTION_MAP = None
     CUSTOM_PILLOWFIGHT = False
+    PILLOWFIGHT_RANDOM_BODY = 0
+    PILLOWFIGHT_RAND_SPACE_PER_THREAD = 'false'
 
     USERS = None
     USER_MOD_THROUGHPUT = float('inf')
@@ -2117,6 +2119,14 @@ class PhaseSettings:
         self.collections = self.COLLECTION_MAP
 
         self.custom_pillowfight = self.CUSTOM_PILLOWFIGHT
+        # 1: random alphanumeric bodies, 2: random printable bodies
+        self.pillowfight_random_body = int(options.get('pillowfight_random_body',
+                                                       self.PILLOWFIGHT_RANDOM_BODY))
+        # Give each pillowfight thread and process its own random key sequence
+        self.pillowfight_rand_space_per_thread = maybe_atoi(
+            options.get('pillowfight_rand_space_per_thread',
+                        self.PILLOWFIGHT_RAND_SPACE_PER_THREAD)
+        )
 
         self.users = self.USERS
 
@@ -2193,6 +2203,7 @@ class PhaseSettings:
         self.key_fmtr = load_settings.key_fmtr
         self.size_variation_max = load_settings.size_variation_max
         self.size_variation_min = load_settings.size_variation_min
+        self.pillowfight_random_body = load_settings.pillowfight_random_body
 
     def configure_client_settings(self, client_settings):
         if hasattr(client_settings, "pillowfight"):
@@ -2357,6 +2368,7 @@ class LoadSettings(PhaseSettings):
 
     UNIFORM_COLLECTION_LOAD_TIME = 0
     CONCURRENT_COLLECTION_LOAD = 0
+    OVERWRITE_PASSES = 0
 
     ITEMS_TOLERANCE_PERCENT = 0
 
@@ -2371,6 +2383,8 @@ class LoadSettings(PhaseSettings):
         self.items_tolerance_percent = float(
             options.get("items_tolerance_percent", self.ITEMS_TOLERANCE_PERCENT)
         )
+        # Extra full rewrites after the load, e.g. to build up fragmentation
+        self.overwrite_passes = int(options.get('overwrite_passes', self.OVERWRITE_PASSES))
 
     def configure(self, test_config):
         self.configure_client_settings(test_config.client_settings)
@@ -3022,6 +3036,26 @@ class ExtraAccessSettings(PhaseSettings):
         self.range_distance = load_settings.range_distance
 
         self.configure_bucket_list(test_config.buckets)
+
+
+class SweepSettings:
+    """Re-run the access phase once per value of one access setting.
+
+    `warmup_time` is an unmeasured access run before each iteration, `cooldown` a pause between
+    iterations (both in seconds).
+    """
+
+    PARAMETER = None
+    VALUES = ''
+    WARMUP_TIME = 0
+    COOLDOWN = 180
+
+    def __init__(self, options: dict):
+        self.parameter = options.get('parameter', self.PARAMETER)
+        self.values = [v.strip() for v in options.get('values', self.VALUES).split(',')
+                       if v.strip()]
+        self.warmup_time = int(options.get('warmup_time', self.WARMUP_TIME))
+        self.cooldown = int(options.get('cooldown', self.COOLDOWN))
 
 
 class CbbackupmgrSettings:
@@ -4839,6 +4873,11 @@ class TestConfig(Config):
         if base_settings.workload_mix:
             mix = self._get_mixed_phase_settings('extra_access', base_settings)
         return mix
+
+    @property
+    def sweep_settings(self) -> SweepSettings:
+        options = self._get_options_as_dict('sweep')
+        return SweepSettings(options)
 
     @property
     def rebalance_settings(self) -> RebalanceSettings:

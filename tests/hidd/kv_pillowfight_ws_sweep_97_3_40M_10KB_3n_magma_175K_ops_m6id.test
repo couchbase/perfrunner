@@ -1,0 +1,68 @@
+[test_case]
+test = perfrunner.tests.magma.PillowFightSweepTest
+
+[showfast]
+title = Ops/sec at 175K ops/sec target, cbc-pillowfight, 3 nodes, m6id.4xlarge, 97/3 R/W, 1 bucket x 40M x 10KB, 50%% fragmentation, Magma
+component = hidd
+category = ops
+
+# 52 of 64 GiB leaves ~12 GB free, as on i4i.4xlarge (memcached RSS peaked at ~93% of quota)
+[cluster]
+mem_quota = 53248
+initial_nodes = 3
+num_buckets = 1
+enable_cpu_cores = false
+
+[bucket]
+replica_number = 1
+eviction_policy = fullEviction
+backend_storage = magma
+
+# bg fetchers default to one per Reader thread (128), each serving 2-3 of the ~341 active
+# vBuckets per node; 1024 gives each vBucket ~3
+[bucket_extras]
+max_num_bgfetchers = 1024
+
+[compaction]
+magma_fragmentation_percentage = 50
+
+# The REST API caps Reader threads at 64, so set 128 in ns_config; the second payload logs it
+[diag_eval]
+payloads =
+    ns_config:set(memcached, lists:keystore(num_reader_threads, 1, ns_config:search(ns_config:latest(), memcached, []), {num_reader_threads, 128})).
+    ns_config:search(memcached).
+
+# Peaks at ~562 GB of the 950 GB NVMe per node
+[load]
+items = 40000000
+size = 10240
+workers = 128
+workload_instances = 5
+batch_size = 100
+connstr_params = {'ipv6': 'allow', 'enable_tracing': 'false', 'operation_timeout': 30}
+pillowfight_random_body = 1
+overwrite_passes = 1
+
+[access]
+items = 40000000
+updates = 3
+workers = 128
+workload_instances = 5
+batch_size = 100
+iterations = -1
+time = 1800
+throughput = 175000
+pillowfight_rand_space_per_thread = 1
+latency_percentiles = 50,90,99,99.9
+
+[sweep]
+parameter = working_set
+values = 50,75,100
+warmup_time = 600
+cooldown = 180
+
+[stats]
+collect_mctimings = true
+
+[clients]
+libcouchbase = 3.3.12

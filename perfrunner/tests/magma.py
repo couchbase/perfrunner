@@ -1,15 +1,17 @@
 import copy
 import json
 import os
+import re
 import time
-from typing import Callable
+from typing import Callable, Optional
 
 from decorator import decorator
 
 from logger import logger
 from perfrunner.helpers import local
-from perfrunner.helpers.cbmonitor import timeit, with_stats
+from perfrunner.helpers.cbmonitor import stats_phase, timeit, with_stats
 from perfrunner.helpers.config_files import TimeTrackingFile
+from perfrunner.helpers.metrics import Metric
 from perfrunner.helpers.misc import pretty_dict, read_json
 from perfrunner.helpers.profiler import with_profiles
 from perfrunner.helpers.worker import (
@@ -18,6 +20,7 @@ from perfrunner.helpers.worker import (
     ycsb_data_load_task,
     ycsb_task,
 )
+from perfrunner.settings import AccessSettings
 from perfrunner.tests import PerfTest, TargetIterator
 from perfrunner.tests.n1ql import N1QLThroughputTest
 from perfrunner.tests.rebalance import RebalanceKVTest
@@ -958,6 +961,207 @@ class PillowFightDGMTest(StabilityBootstrap):
         self.access()
 
         self.report_kpi()
+
+
+class PillowFightSweepTest(PillowFightDGMTest):
+    """Load once, then run a warmup and a measured access phase per value of one access setting.
+
+    Setup loads, rewrites the data `[load] overwrite_passes` times and waits for fragmentation.
+    KPIs (and mctimings latencies, if collected) are tagged with the sweep value:
+    """
+
+    SWEEP_PARAMETERS = {
+        "working_set": (float, "{}% working set"),
+        "workers": (int, "{} threads"),
+        "throughput": (float, "{} ops/sec target"),
+    }
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.sweep_settings = self.test_config.sweep_settings
+        if self.sweep_settings.parameter not in self.SWEEP_PARAMETERS:
+            raise ValueError(
+                f"[sweep] parameter must be one of {sorted(self.SWEEP_PARAMETERS)}, "
+                f"got {self.sweep_settings.parameter!r}"
+            )
+        if not self.sweep_settings.values:
+            raise ValueError("[sweep] values must list at least one value")
+        self.sweep_value: Optional[str] = None
+        self.sweep_index = 0
+        # (value, {"mean" | percentile: ops/sec}, {op: {percentile: ms}}) per iteration
+        self.sweep_results: list[tuple[str, dict, dict]] = []
+
+    def sweep_access_settings(self, value: str) -> AccessSettings:
+        settings = self.test_config.access_settings
+        parse, _ = self.SWEEP_PARAMETERS[self.sweep_settings.parameter]
+        setattr(settings, self.sweep_settings.parameter, parse(value))
+        return settings
+
+    def run_access(self, settings: AccessSettings):
+        PerfTest.access(self, task=pillowfight_task, settings=settings)
+
+    def warmup(self, value: str):
+        settings = self.sweep_access_settings(value)
+        settings.time = self.sweep_settings.warmup_time
+        logger.info(f"Warming up for {settings.time}s")
+        self.run_access(settings)
+
+    @with_profiles
+    def access(self, settings: AccessSettings):
+        # Prometheus KPIs are read by phase name, so give each iteration its own
+        with stats_phase(self, f"access_{self.sweep_label}"):
+            self.run_access(settings)
+
+    @property
+    def sweep_label(self) -> str:
+        """Tag for the current iteration's metric ids and files, e.g. working_set_25."""
+        return re.sub(r"\W", "", f"{self.sweep_settings.parameter}_{self.sweep_value}")
+
+    def tag_metric(self, metric: Metric) -> Metric:
+        value, snapshots, metric_info = metric
+        _, description = self.SWEEP_PARAMETERS[self.sweep_settings.parameter]
+        metric_info = dict(
+            metric_info,
+            id=f"{metric_info['id']}_{self.sweep_label}",
+            title=f"{metric_info['title']} ({description.format(self.sweep_value)})",
+            orderBy=f"{metric_info.get('orderBy') or ''}{self.sweep_index:02d}",
+        )
+        return value, snapshots, metric_info
+
+    def report_throughput(self) -> dict:
+        if not self.test_config.stats_settings.enabled:
+            return {}
+
+        throughput = {}
+        mean, snapshots, metric_info = self.metrics.avg_ops()[0]
+        if not metric_info['title'].startswith("Average"):
+            metric_info = dict(metric_info, title=f"Average {metric_info['title']}")
+        self.reporter.post(*self.tag_metric((mean, snapshots, metric_info)))
+        throughput["mean"] = mean
+
+        percentiles = self.test_config.access_settings.throughput_percentiles
+        for metric in self.metrics.max_ops(percentiles=percentiles):
+            self.reporter.post(*self.tag_metric(metric))
+            _, _, metric_info = metric
+            if not metric_info['statGroup']:
+                throughput[metric_info['percentile']] = metric[0]
+        return throughput
+
+    def post_mctimings_latencies(self, metric_fn, operations: Optional[list[str]] = None):
+        pass
+
+    def report_latencies(self) -> dict[str, dict[float, float]]:
+        if not self.test_config.stats_settings.collect_mctimings:
+            return {}
+        if not local.cb_tools_available():
+            logger.warning("Couchbase tools are unavailable; skipping mctimings latencies")
+            return {}
+
+        mctimings_data = self.collect_and_log_mctimings(
+            output_file=f"mctimings_histogram_{self.sweep_label}.log"
+        )
+        percentiles = self.test_config.access_settings.latency_percentiles
+        latencies = {}
+        rows = self.metrics.get_mctimings_latency_histogram(
+            mctimings_data, latency_percentiles=percentiles
+        )
+        for op, label, latency_ms in rows:
+            if label == "avg":
+                continue
+            latencies.setdefault(op, []).append(latency_ms)
+            metric = self.metrics.mctimings_latency(f"mctimings {label} {op}", latency_ms)
+            self.reporter.post(*self.tag_metric(metric))
+        return {op: dict(zip(percentiles, values)) for op, values in latencies.items()}
+
+    def log_sweep_summary(self):
+        parameter = self.sweep_settings.parameter
+        throughput_percentiles = self.test_config.access_settings.throughput_percentiles
+        latency_percentiles = self.test_config.access_settings.latency_percentiles
+
+        throughput_columns = ["mean"] + throughput_percentiles
+        header = [parameter, "mean ops/sec"] + \
+            [f"P{p:g} ops/sec" for p in throughput_percentiles] + ["op"] + \
+            [f"P{p:g} (ms)" for p in latency_percentiles]
+        table = [header]
+        for value, throughput, latencies in self.sweep_results:
+            ops = [str(throughput.get(column, "n/a")) for column in throughput_columns]
+            for op, by_percentile in sorted(latencies.items()) or [("n/a", {})]:
+                table.append([value] + ops + [op] + [
+                    f"{by_percentile[p]:.3f}" if p in by_percentile else "n/a"
+                    for p in latency_percentiles
+                ])
+
+        widths = [max(len(row[i]) for row in table) for i in range(len(header))]
+        lines = ["  ".join(cell.rjust(width) for cell, width in zip(row, widths))
+                 for row in table]
+        lines.insert(1, "  ".join("-" * width for width in widths))
+        logger.info(
+            "Sweep summary (latencies are server-side KV times from mctimings):\n"
+            + "\n".join(lines)
+        )
+
+    def log_num_items(self):
+        bucket_replica = self.test_config.bucket.replica_number
+        expected = self.test_config.load_settings.items * (1 + bucket_replica)
+        for target in self.target_iterator:
+            num_items = self.monitor.get_num_items(target.node, target.bucket, bucket_replica)
+            if num_items == expected:
+                logger.info(f"{target.bucket} holds all {expected:,} items (including replicas)")
+            else:
+                logger.warning(
+                    f"{target.bucket} holds {num_items:,} of {expected:,} items (including "
+                    f"replicas), {expected - num_items:,} short"
+                )
+
+    def setup(self):
+        self.download_certificate()
+
+        self.load()
+        self.wait_for_persistence()
+
+        # Each pass rewrites every key, filling in any an earlier pass dropped
+        overwrite_passes = self.test_config.load_settings.overwrite_passes
+        for overwrite_pass in range(overwrite_passes):
+            logger.info(f"Overwrite pass {overwrite_pass + 1}/{overwrite_passes}")
+            self.load()
+            self.wait_for_persistence()
+
+        if overwrite_passes:
+            self.wait_for_fragmentation()
+
+        self.log_num_items()
+
+    def run_sweep(self):
+        values = self.sweep_settings.values
+        for index, value in enumerate(values):
+            if index:
+                logger.info(f"Sleeping {self.sweep_settings.cooldown}s before the next iteration")
+                time.sleep(self.sweep_settings.cooldown)
+
+            logger.info(
+                f"Sweep iteration {index + 1}/{len(values)}: "
+                f"{self.sweep_settings.parameter} = {value}"
+            )
+            if self.sweep_settings.warmup_time:
+                self.warmup(value)
+
+            self.sweep_value, self.sweep_index = value, index
+            try:
+                self.access(self.sweep_access_settings(value))
+                throughput = self.report_throughput()
+                # Append first, so the summary keeps the throughput if latencies fail
+                latencies = {}
+                self.sweep_results.append((value, throughput, latencies))
+                latencies.update(self.report_latencies())
+            finally:
+                self.sweep_value = None
+
+    def run(self):
+        self.setup()
+        try:
+            self.run_sweep()
+        finally:
+            self.log_sweep_summary()
 
 
 class PillowFightCDCTest(CDCTest, PillowFightDGMTest):

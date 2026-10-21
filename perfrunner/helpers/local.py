@@ -810,7 +810,20 @@ def run_cbc_pillowfight(
     time: int = 0,
     collections: Optional[dict] = None,
     custom_pillowfight: bool = False,
+    start_at: int = 0,
+    rate_limit: int = 0,
+    random_body: int = 0,
+    random_seed: Optional[int] = None,
 ):
+    """Run cbc-pillowfight against one bucket.
+
+    `start_at`: first key, i.e. keys are [start_at, start_at + num_items).
+    `rate_limit`: approximate ops/sec cap for the whole process (not per thread, as --help says).
+    `random_body`: times to pass --random-body (1: alphanumeric, 2: printable); otherwise bodies
+    are a single repeated character, which compresses away.
+    `random_seed`: if set, each thread gets its own random key sequence; otherwise all threads
+    and processes walk the same one.
+    """
     executable = "cbc-pillowfight"
     if custom_pillowfight:
         executable = f"/tmp/libcouchbase_custom/libcouchbase/build/bin/{executable}"
@@ -862,6 +875,16 @@ def run_cbc_pillowfight(
     else:
         cmd_args += ["--set-pct", writes, "--num-cycles", num_cycles, "--no-population"]
 
+    if start_at:
+        cmd_args += ["--start-at", start_at]
+
+    if rate_limit:
+        cmd_args += ["--rate-limit", rate_limit]
+
+    cmd_args += ["--random-body"] * random_body
+
+    if random_seed is not None:
+        cmd_args += ["--rand-space-per-thread", "--random-seed", random_seed]
 
     if durability:
         durability_options = {

@@ -46,7 +46,11 @@ class SettingsTest(TestCase):
         failures = []
         for file_name in sorted(glob.glob("tests/**/*.test", recursive=True)):
             try:
-                TestConfig().parse(file_name)
+                test_config = TestConfig()
+                test_config.parse(file_name)
+                # Interpolation errors (e.g. a bare %) only surface when values are read
+                for section in test_config.config.sections():
+                    test_config.config.items(section)
             except Exception as e:
                 failures.append(f"{file_name}: {type(e).__name__}: {e}")
         self.assertEqual(failures, [], f"{len(failures)} config(s) failed to parse")

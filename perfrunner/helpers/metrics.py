@@ -287,11 +287,13 @@ class MetricHelper:
         return value, self._snapshots, metric_info
 
     @property
+    def _jts_settings(self):
+        # The test's own settings, which it may change at runtime (e.g. per-phase jts_logs_dir)
+        return self.test.jts_access
+
+    @property
     def _custom_bucket_names(self):
-        return [
-            f"bucket-{i + 1}"
-            for i in range(int(self.test_config.jts_access_settings.custom_num_buckets))
-        ]
+        return [f"bucket-{i + 1}" for i in range(int(self._jts_settings.custom_num_buckets))]
 
     @property
     def query_id(self) -> str:
@@ -504,7 +506,7 @@ class MetricHelper:
         title = f"Average Throughput (q/sec), {title_override or self._title}"
         timings = self._jts_metric(collector="jts_stats", metric="jts_throughput")
         thr = round(self._mean(timings), 2)
-        thr = round(thr/(int(self.test_config.jts_access_settings.aggregation_buffer_ms)/1000))
+        thr = round(thr/(int(self._jts_settings.aggregation_buffer_ms)/1000))
         if thr > 100:
             thr = round(thr)
         return self._metric(thr, metric_id=metric_id, title=title, order_by=order_by, chirality=1)
@@ -553,7 +555,7 @@ class MetricHelper:
     def _jts_metric(self, collector, metric, percentile=None):
         timings = []
         bucket_names = self.test_config.buckets
-        if int(self.test_config.jts_access_settings.custom_num_buckets) > 0:
+        if int(self._jts_settings.custom_num_buckets) > 0:
             bucket_names = self._custom_bucket_names
         bucket_metric_list = []
         for bucket in bucket_names:
@@ -911,7 +913,7 @@ class MetricHelper:
 
     def _local_jts_values(self, metric: str, bucket: str) -> list[float]:
         """Consolidate JTS metric values for ``bucket`` from the local JTS logs."""
-        settings = self.test_config.jts_access_settings
+        settings = self._jts_settings
         filename = (
             "aggregated_latency.log" if metric == "jts_latency" else "aggregated_throughput.log"
         )

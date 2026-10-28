@@ -1075,6 +1075,16 @@ class FTSFusionMultiVariantThroughputTest(FTSFusionMultiVariantTest):
         )
 
 
+class FTSFusionMultiVariantCloudLatencyTest(FTSFusionMultiVariantLatencyTest):
+    def cleanup_and_restore(self):
+        self.cloud_restore()
+
+
+class FTSFusionMultiVariantCloudThroughputTest(FTSFusionMultiVariantThroughputTest):
+    def cleanup_and_restore(self):
+        self.cloud_restore()
+
+
 class FTSLatencyTestWithIndexStats(FTSLatencyTest):
 
     COLLECTORS = {'fts_stats': True}

@@ -79,3 +79,56 @@ class MonitorNumItemsTest(TestCase):
         self.counts = [980, 985, 989]
         with self.assertRaisesRegex(Exception, "Mismatch in the number of items: 989"):
             self.monitor.monitor_num_items("host", "bucket-1", 1000, 1, max_retry=3)
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float):
+        self.now += seconds
+
+
+class FakeStatsRest:
+    """Serves one per-node data compaction count per poll; the last one repeats."""
+
+    def __init__(self, polls: list[dict[str, int]]):
+        self.polls = polls
+
+    def get_kv_range_stat(self, host: str, metric: str, bucket: str) -> dict:
+        if metric == "kv_ep_magma_seqindex_data_compactions":
+            values = self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
+        else:
+            values = {node: 0.475 for node in self.polls[0]}
+        return {
+            "data": [
+                {"metric": {"nodes": [f"{node}:8091"]}, "values": [[0, str(value)]]}
+                for node, value in values.items()
+            ]
+        }
+
+
+class WaitForMagmaDataCompactionsTest(TestCase):
+    """The wait ends once every node has data compactions and none has finished for a while."""
+
+    def setUp(self):
+        self.clock = FakeClock()
+        patcher = patch("perfrunner.helpers.monitor.time", self.clock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.monitor = Monitor.__new__(Monitor)
+
+    def test_returns_once_every_node_is_quiet(self):
+        self.monitor.rest = FakeStatsRest([{"a": 0, "b": 0}, {"a": 3, "b": 0}, {"a": 5, "b": 2}])
+        self.monitor.wait_for_magma_data_compactions("host", "bucket-1")
+        # The counts last changed on the third poll, 60 s in
+        self.assertEqual(self.clock.now, 60 + Monitor.MAGMA_COMPACTION_QUIET_SECS)
+
+    def test_fails_when_a_node_has_none(self):
+        self.monitor.rest = FakeStatsRest([{"a": 5, "b": 0}])
+        with self.assertRaises(SystemExit):
+            self.monitor.wait_for_magma_data_compactions("host", "bucket-1")
+        self.assertGreaterEqual(self.clock.now, Monitor.MAGMA_COMPACTION_TIMEOUT_SECS)

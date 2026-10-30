@@ -565,6 +565,50 @@ class WorkloadServicesTest(TestCase):
             self.assertFalse(hasattr(vars(PerfTest)[name], "__wrapped__"), name)
 
 
+class OverwriteTest(TestCase):
+    """Overwrite up to the fragmentation threshold, plus `extra_fraction` of the items."""
+
+    ITEMS = 750_000_000
+
+    def overwrite_ops(self, fragmentation: int, extra_fraction: float) -> int:
+        test = Mock()
+        test.rest.get_auto_compaction_settings.return_value = {
+            "autoCompactionSettings": {"magmaFragmentationPercentage": 50}
+        }
+        test.rest.get_bucket_stats.return_value = {
+            "op": {"samples": {"couch_docs_fragmentation": [fragmentation]}}
+        }
+        test.test_config.buckets = ["bucket-1"]
+        test.test_config.load_settings.items = self.ITEMS
+        test.test_config.access_settings = Mock()
+
+        with patch.object(PerfTest, "access") as access:
+            WorkloadServices(test).overwrite(extra_fraction)
+        return access.call_args.kwargs["settings"].ops if access.called else 0
+
+    def test_overwrites_up_to_the_threshold(self):
+        self.assertEqual(self.overwrite_ops(0, 0), self.ITEMS)
+
+    def test_extra_fraction_goes_past_the_threshold(self):
+        self.assertEqual(self.overwrite_ops(0, 0.1), 825_000_000)
+
+    def test_skips_near_the_threshold(self):
+        self.assertEqual(self.overwrite_ops(49, 0), 0)
+
+    def test_extra_fraction_is_the_minimum_near_the_threshold(self):
+        self.assertEqual(self.overwrite_ops(49, 0.1), 75_000_000)
+
+    def test_ops_round_up_to_100k(self):
+        self.assertEqual(self.overwrite_ops(49, 0.00001), 100_000)
+
+    def test_negative_extra_fraction_is_a_plan_error(self):
+        errors = plan_errors(
+            "[cluster]\ninitial_nodes = 1\n[scenario]\nphases = frag\n"
+            "[scenario:frag]\ntype = overwrite\nextra_fraction = -0.1\n"
+        )
+        self.assertTrue(any("must not be negative" in error for error in errors), errors)
+
+
 class StatsServicesTest(TestCase):
     def test_segment_drains_spring_files_before_its_agent_starts(self):
         test = Mock()

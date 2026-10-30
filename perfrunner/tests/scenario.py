@@ -20,6 +20,7 @@ from perfrunner.metrics.promagent import PrometheusAgent
 from perfrunner.settings import (
     AccessSettings,
     ClusterSpec,
+    PhaseSettings,
     RebalanceSettings,
     ScenarioKPISettings,
     ScenarioPhase,
@@ -238,6 +239,59 @@ class WorkloadServices:
 
     def check_num_items(self, tolerance_percent: Optional[float] = None):
         PerfTest.check_num_items(self.test, tolerance_percent=tolerance_percent)
+
+    def wait_for_magma_data_compactions(self):
+        if self.test_config.bucket.backend_storage != "magma":
+            logger.info("Buckets are not magma; skipping waiting for magma data compactions")
+            return
+
+        for bucket in self.test_config.buckets:
+            self.test.monitor.wait_for_magma_data_compactions(self.test.master_node, bucket)
+
+    def overwrite(self, extra_fraction: float = 0):
+        """Overwrite docs until fragmentation reaches the magma fragmentation threshold.
+
+        `extra_fraction` of [load] items is overwritten on top, even when fragmentation is already
+        within 5 points of the threshold, to push every vbucket past it.
+        """
+        compaction_settings = self.test.rest.get_auto_compaction_settings(self.test.master_node)
+        compaction_threshold = compaction_settings["autoCompactionSettings"][
+            "magmaFragmentationPercentage"
+        ]
+        logger.info(f"Magma fragmentation threshold: {compaction_threshold:.1f}%")
+
+        # TODO: account for multi-bucket tests
+        bucket = self.test_config.buckets[0]
+        bucket_stats = self.test.rest.get_bucket_stats(self.test.master_node, bucket)
+        actual_frag = int(bucket_stats["op"]["samples"]["couch_docs_fragmentation"][-1])
+        logger.info(f"{bucket} fragmentation: {actual_frag:.1f}%")
+
+        items = self.test_config.load_settings.items
+        overwrite_ops = int(items * extra_fraction)
+        if actual_frag < (compaction_threshold - 5):
+            target_fraction_overwritten = min(
+                compaction_threshold / (100 - compaction_threshold), 1
+            )
+            fraction_overwritten = actual_frag / (100 - actual_frag)
+            overwrite_ops += int(items * (target_fraction_overwritten - fraction_overwritten))
+        elif not overwrite_ops:
+            logger.info("Fragmentation within 5% points of threshold. Skipping overwrite phase.")
+            return
+
+        if (overwrite_ops % 100_000) != 0:
+            overwrite_ops = 100_000 * ((overwrite_ops // 100_000) + 1)
+        logger.info(f"Running overwrite phase with {overwrite_ops} ops")
+
+        overwrite_settings = self.test_config.access_settings
+        overwrite_settings.time = PhaseSettings.TIME
+        overwrite_settings.creates = 0
+        overwrite_settings.reads = 0
+        overwrite_settings.updates = 100
+        overwrite_settings.deletes = 0
+        overwrite_settings.ops = overwrite_ops
+        overwrite_settings.throughput = float("inf")
+        overwrite_settings.workers = self.test_config.load_settings.workers
+        PerfTest.access(self.test, settings=overwrite_settings)
 
 
 class TopologyService:
@@ -1261,6 +1315,14 @@ class WaitForPersistenceCommand(PhaseCommand):
 
 
 @dataclass(frozen=True)
+class WaitForMagmaDataCompactionsCommand(PhaseCommand):
+    NAME = "wait_for_magma_data_compactions"
+
+    def execute(self, services: ScenarioServices, state: ScenarioState, record: PhaseRecord):
+        services.workloads.wait_for_magma_data_compactions()
+
+
+@dataclass(frozen=True)
 class CheckNumItemsCommand(PhaseCommand):
     NAME = "check_num_items"
     # None means use [load] items_tolerance_percent.
@@ -1291,6 +1353,23 @@ def resolve_rebalance_settings(
         if (value := phase_options.pop(option, None)) is not None:
             options[option] = value
     return RebalanceSettings(options)
+
+
+@dataclass(frozen=True)
+class OverwriteCommand(PhaseCommand):
+    NAME = "overwrite"
+    # Fraction of [load] items to overwrite past the magma fragmentation threshold.
+    extra_fraction: float = 0
+
+    @classmethod
+    def from_phase(cls, phase: ScenarioPhase, test_config: TestConfig) -> "OverwriteCommand":
+        extra_fraction = float(phase.options.pop("extra_fraction", 0))
+        if extra_fraction < 0:
+            raise ScenarioConfigError(f"extra_fraction must not be negative, got {extra_fraction}")
+        return cls(extra_fraction=extra_fraction)
+
+    def execute(self, services: ScenarioServices, state: ScenarioState, record: PhaseRecord):
+        services.workloads.overwrite(self.extra_fraction)
 
 
 @dataclass(frozen=True)

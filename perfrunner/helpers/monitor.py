@@ -27,6 +27,7 @@ class Monitor:
     POLLING_INTERVAL_ANALYTICS = 15
     POLLING_INTERVAL_EVENTING = 1
     POLLING_INTERVAL_FRAGMENTATION = 10
+    POLLING_INTERVAL_MAGMA_COMPACTION = 30
     POLLING_INTERVAL_SGW = 1
     POLLING_INTERVAL_SGW_MIGRATION = 15
     POLLING_INTERVAL_SGW_LOGSTREAMING = 5
@@ -34,6 +35,9 @@ class Monitor:
     DEFAULT_REBALANCE_TIMEOUT = 600
     DEFAULT_REBALANCE_JOB_TIMEOUT = 3600
     TIMEOUT = 3600 * 12
+
+    MAGMA_COMPACTION_QUIET_SECS = 300
+    MAGMA_COMPACTION_TIMEOUT_SECS = 3600 * 6
 
     DISK_QUEUES = (
         'ep_queue_size',
@@ -1469,6 +1473,56 @@ class Monitor:
             if fragmentation <= target_fragmentation:
                 break
             time.sleep(self.POLLING_INTERVAL)
+
+    def get_kv_stat_per_node(self, host: str, bucket: str, metric: str) -> dict[str, float]:
+        """Return the latest value of a per-bucket KV stat on each node."""
+        stats = self.rest.get_kv_range_stat(host, metric, bucket)
+        return {
+            series["metric"]["nodes"][0].split(":")[0]: float(series["values"][-1][-1])
+            for series in stats["data"]
+        }
+
+    def wait_for_magma_data_compactions(self, host: str, bucket: str):
+        """Wait until every node has run magma seq-index data compactions and they have stopped.
+
+        A data compaction is magma's seq-index garbage collection, which a vbucket triggers when
+        its fragmentation passes the threshold. A node with none has no vbucket past it. The
+        count goes up when a compaction finishes, so the last one may still be running.
+        """
+        logger.info(f"Waiting for magma seq-index data compactions to finish for {bucket}")
+        metric = "kv_ep_magma_seqindex_data_compactions"
+
+        t0 = last_change = time.time()
+        counts = {}
+        while time.time() - t0 < self.MAGMA_COMPACTION_TIMEOUT_SECS:
+            try:
+                new_counts = self.get_kv_stat_per_node(host, bucket, metric)
+                if new_counts != counts:
+                    counts, last_change = new_counts, time.time()
+                    logger.info(f"Magma seq-index data compactions for {bucket}: {counts}")
+                elif (
+                    counts
+                    and all(counts.values())
+                    and time.time() - last_change >= self.MAGMA_COMPACTION_QUIET_SECS
+                ):
+                    fragmentation = self.get_kv_stat_per_node(
+                        host, bucket, "kv_ep_magma_fragmentation_ratio"
+                    )
+                    logger.info(
+                        f"Magma data compactions finished for {bucket}, "
+                        f"fragmentation ratio: {fragmentation}"
+                    )
+                    return
+            except Exception as ex:
+                logger.warning(f"Failed to get magma compaction stats: {ex}")
+
+            time.sleep(self.POLLING_INTERVAL_MAGMA_COMPACTION)
+
+        idle_nodes = sorted(node for node, count in counts.items() if not count) or "none"
+        logger.interrupt(
+            f"Magma data compactions for {bucket} did not finish within "
+            f"{self.MAGMA_COMPACTION_TIMEOUT_SECS} seconds. Nodes with none: {idle_nodes}"
+        )
 
     def monitor_sgimport_queues(self, host: str, expected_docs: int):
         logger.info('Monitoring SGImport items:')

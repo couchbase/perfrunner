@@ -2118,6 +2118,10 @@ class DefaultRestHelper(RestBase):
         resp = self.get(url=url)
         return resp.json()
 
+    def get_kv_range_stat(self, host: str, metric: str, bucket: str) -> dict:
+        api = f"pools/default/stats/range/{metric}?bucket={bucket}&start=-1&step=1"
+        return self.get(url=self._get_api_url(host=host, path=api)).json()
+
     def get_metering_stats(self, host, apply_functions=[]) -> dict:
         data = [
             {

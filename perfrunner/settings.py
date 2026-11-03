@@ -1119,7 +1119,6 @@ class ClusterSettings:
     CLIENT_CERT_AUTH_STATE = ClientCertAuthState.ENABLE
     ENABLE_QUERY_AWR = None
     ENABLE_FUSION = "false"
-    ENABLE_KV_FBR = "true"  # Only works for CB 8.1+
     QUERY_AWR_BUCKET = 'bucket-1'
     QUERY_AWR_SCOPE = 'scope-awr'
     QUERY_AWR_COLLECTION = 'collection-awr'
@@ -1204,7 +1203,6 @@ class ClusterSettings:
         self.enable_query_awr = options.get('enable_query_awr',
                                             self.ENABLE_QUERY_AWR)
         self.enable_fusion = maybe_atoi(options.get('enable_fusion', self.ENABLE_FUSION))
-        self.enable_kv_fbr = maybe_atoi(options.get('enable_kv_fbr', self.ENABLE_KV_FBR))
         # Apply the legacy password policy (min length 6, no character rules) on new clusters
         self.legacy_password_policy = maybe_atoi(
             options.get("legacy_password_policy", self.LEGACY_PASSWORD_POLICY)
@@ -1579,6 +1577,7 @@ class RebalanceSettings:
     STOP_AFTER = 180
     FTS_PARTITIONS = "1"
     FTS_MAX_DCP_PARTITIONS = "0"
+    ENABLE_KV_FBR = "true"  # Only works for CB 8.1+
 
     def __init__(self, options: dict):
         nodes_after = options.get('nodes_after', '').split()
@@ -1597,6 +1596,7 @@ class RebalanceSettings:
         self.services = options.get('services', 'kv')
         self.rebalance_config = options.get('rebalance_config', None)
         self.rebalance_timeout = int(options.get('rebalance_timeout', 0))
+        self.enable_kv_fbr = maybe_atoi(options.get('enable_kv_fbr', self.ENABLE_KV_FBR))
         self.reb_out_one_by_one = maybe_atoi(options.get("reb_out_one_by_one", "false"))
         self.latency_reporting_windows = [
             # options: pre, during, post

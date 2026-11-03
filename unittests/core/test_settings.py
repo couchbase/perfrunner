@@ -15,6 +15,15 @@ class SettingsTest(TestCase):
         query_params = test_config.access_settings.query_params
         self.assertEqual(query_params, {"stale": "false"})
 
+    def test_rebalance_enable_kv_fbr(self):
+        test_config = TestConfig()
+        test_config.parse("tests/query_lat_20M_basic.test")
+        self.assertIs(test_config.rebalance_settings.enable_kv_fbr, True)
+
+        test_config.config.add_section("rebalance")
+        test_config.config.set("rebalance", "enable_kv_fbr", "false")
+        self.assertIs(test_config.rebalance_settings.enable_kv_fbr, False)
+
     def test_cluster_specs(self):
         for file_name in glob.glob("clusters/*.spec") + glob.glob(
             "cloud/infrastructure/**/*.spec", recursive=True

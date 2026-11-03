@@ -78,7 +78,7 @@ class ClusterManagerBase:
         settings_from_config = self.test_config.internal_settings
         if self.build_tuple >= (8, 1, 0, 1529):
             settings_from_config["dataServiceFileBasedRebalanceEnabled"] = str(
-                self.test_config.cluster.enable_kv_fbr
+                self.test_config.rebalance_settings.enable_kv_fbr
             ).lower()
 
         if not (settings := settings or settings_from_config):

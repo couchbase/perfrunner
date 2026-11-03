@@ -384,6 +384,17 @@ class CloudVMDeployer:
             self.infra_spec.config.set("infrastructure", "region", self.region)
             self.infra_spec.update_spec_file()
 
+    def capella_name(self, cluster: str) -> str:
+        """Name a Capella resource for the humans reading the Capella UI and Fleet Manager.
+
+        Jenkins passes its BUILD_TAG (job name and build number) as --tag. A spec with more than one
+        cluster adds the cluster's label from the spec, so the names stay apart.
+        """
+        name = self.options.tag or f"perf-{self.uuid}"
+        if len(self.infra_spec.config.options("clusters")) > 1:
+            name += f"-{cluster}"
+        return name
+
     def deploy(self) -> dict:
         # Configure terraform
         if not self.populate_tfvars():
@@ -1220,9 +1231,7 @@ class CapellaProvisionedDeployer(CloudVMDeployer):
             self.infra_spec,
             self.node_list['clusters'],
             self.options.enable_disk_autoscaling)
-        names = [f"perf-cluster-{self.uuid}" for _ in specs]
-        if len(names) > 1:
-            names = [f"{name}-{i}" for i, name in enumerate(names)]
+        names = [self.capella_name(c) for c in self.infra_spec.infrastructure_clusters]
 
         for name, spec in zip(names, specs):
             config = {
@@ -1846,7 +1855,9 @@ class AppServicesDeployer(CapellaProvisionedDeployer):
         """
         config = {
             "clusterId": cluster_id,
-            "name": f"perf-sgw-{self.uuid}",
+            "name": self.capella_name(
+                list(self.infra_spec.infrastructure_clusters)[self.cluster_ids.index(cluster_id)]
+            ),
             "description": "",
             "desired_capacity": self.test_config.syncgateway_settings.nodes,
             "compute": {"type": self.test_config.syncgateway_settings.instance},
@@ -2125,9 +2136,7 @@ class CapellaColumnarDeployer(CloudVMDeployer):
     def deploy_columnar_instances(self):
         instance_sizes = [len(servers) for _, servers in self.infra_spec.clusters]
         node_groups = [servers[0].split(".")[2] for _, servers in self.infra_spec.clusters]
-        names = [f"perf-columnar-{self.uuid}" for _ in instance_sizes]
-        if len(names) > 1:
-            names = [f'{name}-{i}'for i, name in enumerate(names)]
+        names = [self.capella_name(c) for c, _ in self.infra_spec.clusters]
 
         logger.info("Fetching deployment options for Columnar instances.")
         resp = self.columnar_api.get_deployment_options(self.tenant_id, self.csp, self.region)

@@ -27,10 +27,12 @@ def make_deployer(
     """
     deployer = object.__new__(terraform.AppServicesDeployer)
     deployer.infra_spec = infra_spec or SimpleNamespace(
-        config=SimpleNamespace(set=lambda *args: None), update_spec_file=lambda: None
+        config=SimpleNamespace(set=lambda *args: None, options=lambda section: ["couchbase1"]),
+        infrastructure_clusters={"couchbase1": ""},
+        update_spec_file=lambda: None,
     )
     deployer.cluster_ids = infra_spec.capella_cluster_ids if infra_spec else ["cluster-a"]
-    deployer.options = SimpleNamespace(capella_sgw_version=None)
+    deployer.options = SimpleNamespace(capella_sgw_version=None, tag=None)
     deployer.test_config = SimpleNamespace(
         syncgateway_settings=SimpleNamespace(nodes=nodes, instance="n2-custom-16-32768")
     )
@@ -137,6 +139,28 @@ class AppServicesMultiClusterTest(TestCase):
                 "syncgateways1": ["a.apps.example.com"] * 2,
                 "syncgateways2": ["b.apps.example.com"] * 2,
             },
+        )
+
+    def test_each_backend_is_named_after_its_own_cluster(self):
+        names = []
+
+        def create_sgw_backend(tenant_id, config):
+            names.append(config["name"])
+            return response(200, {"id": self.BACKENDS[config["clusterId"]]})
+
+        deployer = make_deployer(
+            self.cluster_spec,
+            create_sgw_backend=create_sgw_backend,
+            get_sgw_info=lambda *args: response(200, {"data": {"status": {"state": "healthy"}}}),
+        )
+        deployer.options.tag = "jenkins-CapellaTester-7"
+
+        with patch.object(terraform, "sleep", lambda secs: None):
+            for cluster_id in ("cluster-a", "cluster-b"):
+                deployer.deploy_cluster_internal_api(cluster_id)
+
+        self.assertEqual(
+            names, ["jenkins-CapellaTester-7-couchbase1", "jenkins-CapellaTester-7-couchbase2"]
         )
 
     def test_deploy_allows_ips_on_every_backend(self):

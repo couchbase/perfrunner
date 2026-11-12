@@ -1273,6 +1273,16 @@ class RemoteLinux(Remote):
             sector_size = run(f"blockdev --getss {device}")
         return sector_size
 
+    def get_process_cpu_seconds(self, server: str, process: str) -> float:
+        """Return the user + system CPU seconds ``process`` has used on ``server``."""
+        with settings(host_string=server):
+            stat, clock_ticks = run(
+                f"cat /proc/$(pidof -s {process})/stat && getconf CLK_TCK"
+            ).splitlines()
+        # utime and stime are fields 14 and 15, the 12th and 13th after "(command name)"
+        fields = stat.rsplit(")", 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / int(clock_ticks)
+
     def get_memcached_io_stats(self, server: str):
         logger.info(f"Getting memcached stats for {server}")
         stats = ""

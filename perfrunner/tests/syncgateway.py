@@ -7,9 +7,8 @@ import posixpath
 import re
 import shutil
 from collections.abc import Iterable
-from multiprocessing import Pool
 from time import sleep, time
-from typing import Callable
+from typing import Callable, Optional
 
 from logger import logger
 from perfrunner.helpers import local
@@ -247,6 +246,21 @@ class SGPerfTest(PerfTest):
         else:
             local.build_ycsb(ycsb_client)
 
+    def setup_cblite(self, clients: list[str], db_names: list[str], collections: list[str]):
+        """Install cblite on the clients, and create its dbs, on a ramdisk if set."""
+        sgs = self.settings.syncgateway_settings
+        try:
+            self.remote.kill_cblite()
+        except Exception as ex:
+            logger.warning(ex)
+        # Downloaded here and uploaded, as Capella clients can't reach latestbuilds
+        download_file(cblite_package_url(sgs.cblite_version), CBLITE_PACKAGE)
+        self.remote.install_cblite(CBLITE_PACKAGE)
+        self.remote.create_cblite_directory()
+        if sgs.ramdisk_size:
+            self.remote.create_cblite_ramdisk(sgs.ramdisk_size)
+        self.remote.create_cblite_dbs(clients, db_names, collections)
+
     def collect_execution_logs(self):
         if self.worker_manager.is_remote:
             if os.path.exists(self.LOCAL_DIR):
@@ -476,7 +490,9 @@ class SGPerfTest(PerfTest):
             for host in hosts
         )
 
-        if warn_count > self.test_config.syncgateway_settings.max_warnings:
+        max_warnings = self.test_config.syncgateway_settings.max_warnings
+        logger.info(f"SGW resource utilization warnings: {warn_count} (max {max_warnings})")
+        if warn_count > max_warnings:
             return warn_count
 
     def channel_list(self, number_of_channels: int):
@@ -1923,11 +1939,25 @@ class SGWriteReplicatePull(SGWrite, SGReplicateMultiClusterPull):
             )
 
     def set_puller_start_seq(self):
-        """Start the continuous pullers from the current sequence, so they skip the loaded docs."""
+        """Start the continuous pullers after the loaded docs, so they have nothing to catch up on.
+
+        From the puller nodes' highest stable cached sequence: a node's `update_seq` is only the
+        last sequence it allocated, far behind the docs other nodes wrote.
+        """
         sgs = self.settings.syncgateway_settings
-        host = get_puller_hosts(self.cluster_spec, sgs)[0]
-        sgs.sg_blackholepuller_since = self.rest.sgw_get_update_seq(host, "db-1")
-        logger.info(f"Continuous pullers start from sequence {sgs.sg_blackholepuller_since}")
+        since = max(
+            int(
+                parse_prometheus_stat(
+                    self.rest.get_sg_stats(host), "sgw_cache_high_seq_stable", database="db-1"
+                )
+            )
+            for host in get_puller_hosts(self.cluster_spec, sgs)
+        )
+        if not since:
+            # Starting from 0 would pull every loaded doc
+            raise Exception("No sgw_cache_high_seq_stable for db-1 on the puller nodes")
+        sgs.sg_blackholepuller_since = since
+        logger.info(f"Continuous pullers start from sequence {since}")
 
     def wait_for_pullers_caught_up(self):
         sgs = self.settings.syncgateway_settings
@@ -2103,6 +2133,12 @@ class SGReplicateMultiClusterPush(SGPerfTest):
 
 
 class DeltaSync(SGPerfTest):
+    """Time a one-shot cblite replication of updated docs, sent as deltas, from the first client.
+
+    Pull tests write and update the docs in SGW with YCSB, push tests in cblite with cblite_docs.py.
+    """
+
+    sgw_vcpus: Optional[float] = None  # In the last replication, with mem_cpu_stats
 
     def load_docs(self):
         self.run_sg_phase(
@@ -2126,39 +2162,55 @@ class DeltaSync(SGPerfTest):
             distribute=True
         )
 
-    def start_cblite(self, port: str, db_name: str):
-        local.start_cblitedb(port=port, db_name=db_name)
+    @property
+    def sgw_url(self) -> str:
+        scheme = 'wss' if self.capella_infra else 'ws'
+        return f'{scheme}://{self.sgw_master_node}:{self.public_port}/db-1'
+
+    def cblite_dbs(self) -> tuple[list[str], list[str]]:
+        """Return the dbs replicated first, to fill SGW's delta cache, and the timed dbs."""
+        if self.test_config.syncgateway_settings.deltasync_cachehit_ratio == '100':
+            return ['db-1'], ['db-2']
+        return [], ['db-1']
+
+    def sgw_cpu_seconds(self) -> float:
+        nodes = self.test_config.syncgateway_settings.nodes
+        return sum(
+            self.remote.get_process_cpu_seconds(host, 'sync_gateway')
+            for host in self.cluster_spec.sgw_servers[:nodes]
+        )
+
+    def replicate(self, cblite_dbs: list[str]) -> list[tuple[float, int]]:
+        """Replicate each of ``cblite_dbs`` once, concurrently; return each db's (secs, docs).
+
+        With mem_cpu_stats, also time SGW's CPU: a `top` sample takes longer than most replications.
+        """
+        sgs = self.test_config.syncgateway_settings
+        if sgs.mem_cpu_stats:
+            start, cpu_start = time(), self.sgw_cpu_seconds()
+        logs = self.remote.replicate_cblite_once(sgs.replication_type, self.sgw_url, cblite_dbs)
+        if sgs.mem_cpu_stats:
+            end, cpu_end = time(), self.sgw_cpu_seconds()
+            self.sgw_vcpus = (cpu_end - cpu_start) / (end - start)
+
+        outputs = self.remote.read_files(list(logs.values()))
+        results = []
+        for cblite_db, log in logs.items():
+            output = outputs.get(log, '')
+            logger.info(f'cblite message for {cblite_db}: {output}')
+            match = re.search(r'Completed (\d+) docs in ([\d.]+) secs;', output)
+            if not match:
+                raise Exception(f'cblite replication of {cblite_db} failed: {output}')
+            docs = int(match.group(1))
+            if docs != sgs.documents:
+                raise Exception(f'Partial replication of {cblite_db}: {docs} of {sgs.documents}')
+            results.append((float(match.group(2)), docs))
+        return results
 
     @with_stats
     @with_profiles
-    def cblite_replicate(self, cblite_db: str):
-        replication_type = self.test_config.syncgateway_settings.replication_type
-        sgw_ip = list(self.cluster_spec.sgw_masters)[0]
-        if replication_type == 'PUSH':
-            ret_str = local.replicate_push(self.cluster_spec, cblite_db, sgw_ip)
-        elif replication_type == 'PULL':
-            ret_str = local.replicate_pull(self.cluster_spec, cblite_db, sgw_ip)
-        else:
-            raise Exception(f'incorrect replication type: {replication_type}')
-
-        if ret_str.find('Completed'):
-            logger.info(f'cblite message:{ret_str}')
-            replication_time = float((re.search('docs in (.*) secs;', ret_str)).group(1))
-            docs_replicated = int((re.search('Completed (.*) docs in', ret_str)).group(1))
-            if docs_replicated == int(self.test_config.syncgateway_settings.documents):
-                success_code = 'SUCCESS'
-            else:
-                success_code = 'FAILED'
-                logger.info(
-                    f'Replication failed due to partial replication. Number of docs replicated: \
-                    {docs_replicated}'
-                )
-        else:
-            logger.info(f'Replication failed with error message:{ret_str}')
-            replication_time = 0
-            docs_replicated = 0
-            success_code = 'FAILED'
-        return replication_time, docs_replicated, success_code
+    def cblite_replicate(self, cblite_dbs: list[str]) -> list[tuple[float, int]]:
+        return self.replicate(cblite_dbs)
 
     def _report_kpi(self,
                     replication_time: float,
@@ -2185,15 +2237,12 @@ class DeltaSync(SGPerfTest):
         )
 
         if self.sg_settings.mem_cpu_stats:
-            self.reporter.post(
-                *self.metrics.avg_sg_cpu_usage("Average SGW CPU usage (number vCPUs)")
-            )
+            self.reporter.post(*self.metrics.avg_sg_cpu_usage(
+                "Average SGW CPU usage (number vCPUs)", self.sgw_vcpus
+            ))
             self.reporter.post(
                 *self.metrics.avg_sg_mem_usage("Average SGW Memory usage (MB)")
             )
-
-    def db_cleanup(self):
-        local.cleanup_cblite_db()
 
     def post_deltastats(self):
         sg_server = self.cluster_spec.sgw_servers[0]
@@ -2214,192 +2263,57 @@ class DeltaSync(SGPerfTest):
         )
 
     def run(self):
-        self.download_ycsb()
-
-        if self.test_config.syncgateway_settings.deltasync_cachehit_ratio == '100':
-            self.start_cblite(port='4985', db_name='db-1')
-            self.start_cblite(port='4986', db_name='db-2')
-        else:
-            self.start_cblite(port='4985', db_name='db-1')
-        self.start_memcached()
-        self.load_docs()
-        sleep(20)
-        if self.test_config.syncgateway_settings.deltasync_cachehit_ratio == '100':
-            self.cblite_replicate(cblite_db='db-1')
-            self.cblite_replicate(cblite_db='db-2')
-        else:
-            self.cblite_replicate(cblite_db='db-1')
-        self.post_deltastats()
-        self.run_test()
-
-        if self.test_config.syncgateway_settings.deltasync_cachehit_ratio == '100':
-            self.cblite_replicate(cblite_db='db-1')
-            bytes_transferred_1 = self.get_bytes_transfer()
-            replication_time, docs_replicated, success_code = self.cblite_replicate(
-                cblite_db='db-2')
-        else:
-            bytes_transferred_1 = self.get_bytes_transfer()
-            replication_time, docs_replicated, success_code = self.cblite_replicate(
-                cblite_db='db-1')
-
-        if success_code == 'SUCCESS':
+        sgs = self.test_config.syncgateway_settings
+        push = sgs.replication_type == 'PUSH'
+        warmup_dbs, timed_dbs = self.cblite_dbs()
+        if push and (warmup_dbs or len(timed_dbs) > 1):
+            raise Exception('Push tests replicate db-1 alone')
+        self.setup_cblite(self.cluster_spec.workers[:1], warmup_dbs + timed_dbs, [])
+        try:
+            if push:
+                self.remote.load_deltasync_docs(
+                    'db-1', sgs.documents, int(sgs.fieldcount), int(sgs.fieldlength),
+                    int(sgs.channels),
+                )
+            else:
+                self.download_ycsb()
+                self.start_memcached()
+                self.load_docs()
+                sleep(20)
+            for dbs in (warmup_dbs, timed_dbs):
+                if dbs:
+                    self.cblite_replicate(dbs)
             self.post_deltastats()
-            bytes_transferred_2 = self.get_bytes_transfer()
-            byte_transfer = bytes_transferred_2 - bytes_transferred_1
-            bandwidth = self.calc_bandwidth_usage(
-                synced_bytes=byte_transfer,
-                time_taken=replication_time
-            )
-            throughput = int(docs_replicated/replication_time)
-            self.report_kpi(replication_time, throughput, bandwidth, byte_transfer)
 
-            self.db_cleanup()
-        else:
-            self.db_cleanup()
+            if push:
+                # As YCSB: updatefieldcount updates per doc, of one field or, with
+                # writeallfields, every field
+                fields = int(sgs.fieldcount) if sgs.writeallfields == 'true' else 1
+                self.remote.update_deltasync_docs('db-1', fields, int(sgs.updatefieldcount))
+            else:
+                self.run_test()
 
-        if self.settings.syncgateway_settings.collect_sgw_logs:
-            self.compress_sg_logs()
-            self.get_sg_logs()
-
-        if self.settings.syncgateway_settings.collect_sgw_console:
-            self.get_sg_console()
+            if warmup_dbs:
+                self.cblite_replicate(warmup_dbs)
+            bytes_before = self.get_bytes_transfer()
+            results = self.cblite_replicate(timed_dbs)
+            self.post_deltastats()
+            synced_bytes = self.get_bytes_transfer() - bytes_before
+            secs = sum(secs for secs, _ in results) / len(results)
+            docs = sum(docs for _, docs in results)
+            bandwidth = self.calc_bandwidth_usage(synced_bytes=synced_bytes, time_taken=secs)
+            self.report_kpi(secs, int(docs / secs), bandwidth, synced_bytes)
+        finally:
+            self.remote.create_cblite_directory()  # Wipes the dbs and replication logs
 
 
 class DeltaSyncParallel(DeltaSync):
+    """Time ``replication_concurrency`` cblite dbs pulling the updated docs at once."""
 
-    def generate_dbmap(self, num_dbs: int):
-        db_map = {}
-        for i in range(num_dbs):
-            port = str(4985 + i)
-            db_name = 'db' + str(i)
-            db_map.update({port: db_name})
-        return db_map
-
-    def start_multiplecblite(self, db_map: map):
-        cblite_dbs = []
-        for key in db_map:
-            local.start_cblitedb(port=key, db_name=db_map[key])
-            cblite_dbs.append(db_map[key])
-        return cblite_dbs
-
-    @with_stats
-    @with_profiles
-    def multiple_replicate(self, num_agents: int, cblite_dbs: list):
-        with Pool(processes=num_agents) as pool:
-            logger.info(f'starting cb replicate parallel with {num_agents}')
-            results = pool.map(func=self.cblite_replicate, iterable=cblite_dbs)
-        logger.info(f'end of multiple replicate: {results}')
-        return results
-
-    def cblite_replicate(self, cblite_db: str):
-        replication_type = self.test_config.syncgateway_settings.replication_type
-        sgw_ip = list(self.cluster_spec.sgw_masters)[0]
-        if replication_type == 'PUSH':
-            ret_str = local.replicate_push(self.cluster_spec, cblite_db, sgw_ip)
-        elif replication_type == 'PULL':
-            ret_str = local.replicate_pull(self.cluster_spec, cblite_db, sgw_ip)
-        else:
-            raise Exception(f'incorrect replication type: {replication_type}')
-
-        if ret_str.find('Completed'):
-            logger.info(f'cblite message: {ret_str}')
-            replication_time = float((re.search('docs in (.*) secs;', ret_str)).group(1))
-            docs_replicated = int((re.search('Completed (.*) docs in', ret_str)).group(1))
-            if docs_replicated == int(self.test_config.syncgateway_settings.documents):
-                success_code = 'SUCCESS'
-            else:
-                success_code = 'FAILED'
-                logger.info(
-                    f'Replication failed due to partial replication. Number of docs replicated: \
-                    {docs_replicated}'
-                )
-        else:
-            logger.info(f'Replication failed with error message:{ret_str}')
-            replication_time = 0
-            docs_replicated = 0
-            success_code = 'FAILED'
-        return replication_time, docs_replicated, success_code
-
-    def get_average_time(self, results: list):
-        tmp_sum = 0
-        for result in results:
-            tmp_sum = tmp_sum + result[0]
-        average = tmp_sum/len(results)
-        return average
-
-    def get_docs_replicated(self, results: list):
-        doc_count = 0
-        for result in results:
-            doc_count = doc_count + result[1]
-        return doc_count
-
-    def check_success(self, results: list):
-        success_count = 0
-        for result in results:
-            if result[2] == 'SUCCESS':
-                success_count += 1
-        logger.info(f'success_count :{success_count}')
-        if success_count == len(results):
-            return 1
-        else:
-            return 0
-
-    def run(self):
-        self.download_ycsb()
-        self.start_memcached()
-        num_dbs = int(self.test_config.syncgateway_settings.replication_concurrency)
-        db_map = self.generate_dbmap(num_dbs)
-        cblite_dbs = self.start_multiplecblite(db_map)
-
-        if self.test_config.syncgateway_settings.deltasync_cachehit_ratio == '100':
-            self.start_cblite(port='4983', db_name='db')
-
-        self.load_docs()
-
-        if self.test_config.syncgateway_settings.deltasync_cachehit_ratio == '100':
-            self.cblite_replicate(cblite_db='db')
-
-        num_agents = len(cblite_dbs)
-
-        self.multiple_replicate(num_agents, cblite_dbs)
-
-        bytes_transferred_1 = self.get_bytes_transfer()
-        self.post_deltastats()
-
-        self.run_test()
-
-        if self.test_config.syncgateway_settings.deltasync_cachehit_ratio == '100':
-            self.cblite_replicate(cblite_db='db')
-            bytes_transferred_1 = self.get_bytes_transfer()
-
-        results = self.multiple_replicate(num_agents, cblite_dbs)
-
-        if self.check_success(results) == 1:
-            self.post_deltastats()
-            bytes_transferred_2 = self.get_bytes_transfer()
-            byte_transfer = bytes_transferred_2 - bytes_transferred_1
-            average_time = self.get_average_time(results)
-
-            docs_replicated = self.get_docs_replicated(results)
-
-            throughput = int(docs_replicated/average_time)
-            bandwidth = self.calc_bandwidth_usage(
-                synced_bytes=byte_transfer,
-                time_taken=average_time
-            )
-
-            self.report_kpi(average_time, throughput, bandwidth, byte_transfer)
-
-            self.db_cleanup()
-        else:
-            self.db_cleanup()
-
-        if self.settings.syncgateway_settings.collect_sgw_logs:
-            self.compress_sg_logs()
-            self.get_sg_logs()
-
-        if self.settings.syncgateway_settings.collect_sgw_console:
-            self.get_sg_console()
+    def cblite_dbs(self) -> tuple[list[str], list[str]]:
+        sgs = self.test_config.syncgateway_settings
+        warmup_dbs = ['db'] if sgs.deltasync_cachehit_ratio == '100' else []
+        return warmup_dbs, [f'db{i}' for i in range(int(sgs.replication_concurrency))]
 
 
 class EndToEndTest(SGPerfTest):
@@ -3140,11 +3054,6 @@ class EndToEndMultiCBLTest(EndToEndTest):
             for collection in collections
         ]
 
-    def create_cblite_dbs(self):
-        self.remote.create_cblite_dbs(
-            self.cblite_clients, self.cblite_db_names, self.cblite_collections
-        )
-
     def start_multi_continuous_replication(self):
         replication_type = self.test_config.syncgateway_settings.replication_type
         current_sgw = 0
@@ -3162,6 +3071,7 @@ class EndToEndMultiCBLTest(EndToEndTest):
         logger.info(f'Instances per sgw: {instances_per_sgw}')
         scheme = 'wss' if self.cluster_spec.capella_infrastructure else 'ws'
         sgw_port = 4900 if self.test_config.syncgateway_settings.troublemaker else self.public_port
+        replications = {client: [] for client in self.cblite_clients}
         for db_name in self.cblite_db_names:
             for client in self.cblite_clients:
                 user_num = user_id % total_users
@@ -3186,25 +3096,15 @@ class EndToEndMultiCBLTest(EndToEndTest):
                     current_sgw += 1
                     sgw_ip = self.cluster_spec.sgw_servers[current_sgw]
 
-                self.remote.start_cblite_replication(
-                    client, replication_type, f'{scheme}://{sgw_ip}:{sgw_port}/db-1', db_name,
-                    username, password, self.cblite_collections
+                replications[client].append(
+                    (db_name, f'{scheme}://{sgw_ip}:{sgw_port}/db-1', username, password)
                 )
 
-    def setup_cblite(self):
-        # Downloaded here and uploaded, as Capella clients can't reach latestbuilds
-        download_file(cblite_package_url(self.settings.syncgateway_settings.cblite_version),
-                      CBLITE_PACKAGE)
-        self.remote.install_cblite(CBLITE_PACKAGE)
-        try:
-            self.remote.create_cblite_directory()
-        except Exception as ex:
-            logger.info(ex)
-        if self.settings.syncgateway_settings.ramdisk_size != 0:
-            try:
-                self.remote.create_cblite_ramdisk(self.settings.syncgateway_settings.ramdisk_size)
-            except Exception as ex:
-                logger.info(ex)
+        t0 = time()
+        self.remote.start_cblite_replications(
+            replications, replication_type, self.cblite_collections
+        )
+        logger.info(f'Started the cblite replications in {time() - t0:.1f} seconds')
 
     def load_cblite_docs(self, expected_docs: int):
         """Import each instance's exported docs into its cblite db, and fail if any are missing.
@@ -3254,16 +3154,12 @@ class EndToEndMultiCBLTest(EndToEndTest):
         pass
 
     def run(self):
-        try:
-            self.remote.kill_cblite()
-        except Exception as ex:
-            logger.warning(ex)
         self.remote.modify_tcp_settings()
         self.download_ycsb()
         self.remote.build_syncgateway_ycsb(
             worker_home=self.worker_manager.WORKER_HOME,
             ycsb_instances=int(self.test_config.syncgateway_settings.instances_per_client))
-        self.setup_cblite()
+        self.setup_cblite(self.cblite_clients, self.cblite_db_names, self.cblite_collections)
         if self.test_config.syncgateway_settings.e2e:
             self.update_sync_function()
         self.start_memcached()
@@ -3271,7 +3167,6 @@ class EndToEndMultiCBLTest(EndToEndTest):
         self.init_users()
         self.warmup_cache()
         self.grant_access()
-        self.create_cblite_dbs()
         if self.test_config.syncgateway_settings.troublemaker:
             logger.info("Troublemaker is building")
             self.remote.build_troublemaker()

@@ -45,6 +45,12 @@ YCSB_MAVEN_OPTS = "-Dcheckstyle.skip=true -Xss16m"
 CBLITE_HOME = "/opt/cblite"
 CBLITE = f"{CBLITE_HOME}/bin/cblite"
 CBLITE_DB_DIR = "/tmp/couchbase-mobile-tools"
+# Writes and updates the delta sync push docs on the client
+CBLITE_DOCS_SCRIPT = Path(__file__).with_name("cblite_docs.py")
+# Seconds apt waits for the dpkg lock, which a fresh VM's unattended upgrade can hold
+APT_LOCK_TIMEOUT = 1200
+# run() passes a command to bash as one argument, which Linux caps at 128 KiB
+MAX_COMMAND_BYTES = 100 * 1024
 
 
 def cblite_db_path(db_name: str) -> str:
@@ -438,16 +444,19 @@ class Remote:
 
     @all_clients
     def create_cblite_directory(self):
+        """Create CBLITE_DB_DIR, or empty it in place, as a ramdisk may be mounted on it."""
         logger.info('Creating cblite directory')
-        run('rm -rf /tmp/couchbase-mobile-tools/', quiet=True)
-        run('mkdir /tmp/couchbase-mobile-tools/', quiet=True)
-        run('chmod 777 /tmp/couchbase-mobile-tools', quiet=True)
+        run(
+            f'mkdir -p {CBLITE_DB_DIR} && find {CBLITE_DB_DIR} -mindepth 1 -delete'
+            f' && chmod 777 {CBLITE_DB_DIR}',
+            warn_only=True,
+        )
 
     @all_clients
     def create_cblite_ramdisk(self, ramdisk_size):
         logger.info('Creating cblite ramdisk')
         run(
-            f"mount -t tmpfs -o size={ramdisk_size}m cbliteramdisk /tmp/couchbase-mobile-tools",
+            f"mount -t tmpfs -o size={ramdisk_size}m cbliteramdisk {CBLITE_DB_DIR}",
             quiet=True,
             warn_only=True,
         )
@@ -455,14 +464,17 @@ class Remote:
     @all_clients
     def destroy_cblite_ramdisk(self):
         logger.info('Destroying cblite ramdisk')
-        run('umount /tmp/couchbase-mobile-tools/', quiet=True, warn_only=True)
+        run(f'umount {CBLITE_DB_DIR}', quiet=True, warn_only=True)
 
     @all_clients
     def install_cblite(self, package: str):
         # Outside CBLITE_DB_DIR, which each E2E test wipes and may mount a ramdisk over
         logger.info('Installing cblite')
         put(package, '/tmp/cblite.zip')
-        run('apt-get install -y unzip', quiet=True)
+        run(
+            f'command -v unzip >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get'
+            f' -o DPkg::Lock::Timeout={APT_LOCK_TIMEOUT} install -y -qq unzip'
+        )
         run(f'rm -rf {CBLITE_HOME}')
         run(f'unzip -q /tmp/cblite.zip -d {CBLITE_HOME}')
         run(f'chmod +x {CBLITE}')
@@ -481,14 +493,43 @@ class Remote:
 
         execute(parallel(create), hosts=clients)
 
-    def start_cblite_replication(self,
-                                 worker: str,
-                                 replication_type: str,
-                                 sgw_url: str,
-                                 cblite_db: str,
-                                 user: Optional[str],
-                                 password: Optional[str],
-                                 collections: list[str]):
+    def start_cblite_replications(
+        self,
+        replications: dict[str, list[tuple[str, str, Optional[str], Optional[str]]]],
+        replication_type: str,
+        collections: list[str],
+    ):
+        """Start each client's continuous replications, given as (db, SGW URL, user, password).
+
+        One command per client, run in parallel, so they all start at once.
+        """
+        def start():
+            cmds = [
+                self._cblite_replication_cmd(replication_type, sgw_url, cblite_db, user,
+                                             password, collections)
+                for cblite_db, sgw_url, user, password in replications[env.host_string]
+            ]
+            batches, size = [[]], 0
+            for cmd in cmds:
+                logger.info(f'{env.host_string}: {cmd}')
+                if size + len(cmd) > MAX_COMMAND_BYTES:
+                    batches.append([])
+                    size = 0
+                batches[-1].append(cmd)
+                size += len(cmd) + 1
+            # Each command ends in &, so a batch returns once its replicators are started
+            for batch in batches:
+                run(' '.join(batch), pty=False)
+
+        execute(parallel(start), hosts=list(replications))
+
+    @staticmethod
+    def _cblite_replication_cmd(replication_type: str,
+                                sgw_url: str,
+                                cblite_db: str,
+                                user: Optional[str],
+                                password: Optional[str],
+                                collections: list[str]) -> str:
         db_path = cblite_db_path(cblite_db)
         if replication_type == 'E2E_PUSH':
             subcommand, endpoints, log_name = 'push', f'{db_path} {sgw_url}', 'push'
@@ -502,14 +543,11 @@ class Remote:
         # Without a user the replicator connects as GUEST, as when replication_auth is disabled
         auth = f' --user {user}:{password}' if user else ''
         # Named after the db, unique on the client, as several replicators can share a user
-        cmd = (
+        return (
             f'nohup {CBLITE} {subcommand} --replicate --continuous{auth}'
             f'{cblite_collection_flag(collections)} {endpoints}'
             f' &>{log_name}_{cblite_db}.log &'
         )
-        logger.info(cmd)
-        with settings(host_string=worker):
-            run(cmd, pty=False)
 
     def load_cblite_docs(
         self, imports: dict[str, list[tuple[str, str]]], collections: list[str]
@@ -565,6 +603,58 @@ class Remote:
             f'in {time.time() - start_time:.1f} seconds'
         )
         return exported, loaded
+
+    def _put_cblite_docs_script(self) -> str:
+        put(str(CBLITE_DOCS_SCRIPT), f"/tmp/{CBLITE_DOCS_SCRIPT.name}")
+        return f"/tmp/{CBLITE_DOCS_SCRIPT.name}"
+
+    @master_client
+    def load_deltasync_docs(
+        self, db_name: str, docs: int, fields: int, fieldlength: int, channels: int
+    ):
+        script = self._put_cblite_docs_script()
+        json_file = f"{CBLITE_DB_DIR}/{db_name}.json"
+        run(
+            f"python3 {script} generate --docs {docs} --fields {fields}"
+            f" --fieldlength {fieldlength} --channels {channels} {json_file}"
+        )
+        written, loaded = self._load_cblite_docs(db_name, json_file, collections=[])
+        if loaded < written:
+            raise Exception(f"{db_name} holds {loaded} of the {written} docs written")
+
+    @master_client
+    def update_deltasync_docs(self, db_name: str, fields: int, updates: int):
+        script = self._put_cblite_docs_script()
+        start_time = time.time()
+        r = run(
+            f"python3 {script} update --cblite {CBLITE} --update-fields {fields}"
+            f" --updates {updates} {cblite_db_path(db_name)} {CBLITE_DB_DIR}/{db_name}.json",
+            pty=False,
+        )
+        logger.info(f"{r.strip()} in {db_name} in {time.time() - start_time:.1f} seconds")
+
+    @master_client
+    def replicate_cblite_once(
+        self, replication_type: str, sgw_url: str, db_names: list[str]
+    ) -> dict[str, str]:
+        """Replicate each of ``db_names`` once, concurrently; return each db's log file."""
+        subcommand = {"PUSH": "push", "PULL": "pull"}[replication_type]
+        logs = {db_name: f"{CBLITE_DB_DIR}/{subcommand}_{db_name}.log" for db_name in db_names}
+        cmds = [
+            f"{CBLITE} {subcommand} --user guest:guest {cblite_db_path(db_name)} {sgw_url}"
+            f" &>{log} &"
+            for db_name, log in logs.items()
+        ]
+        logger.info(f"Running {len(cmds)} cblite {subcommand}: {cmds[0]} ...")
+        run(f"{' '.join(cmds)} wait", pty=False)
+        return logs
+
+    @master_client
+    def read_files(self, paths: list[str]) -> dict[str, str]:
+        """Return the content of each of ``paths`` that exists, read in one SSH call."""
+        output = run(f"tail -v -n +1 {' '.join(paths)}", pty=False, quiet=True)
+        parts = re.split(r"^==> (.+) <==$", output, flags=re.M)[1:]
+        return {path: content.strip() for path, content in zip(parts[::2], parts[1::2])}
 
     def get_cblite_info(self, worker: str, db_names: list[str], timeout: int = 120):
         cmd = "; ".join(f"{CBLITE} info {cblite_db_path(db_name)} 2>&1" for db_name in db_names)

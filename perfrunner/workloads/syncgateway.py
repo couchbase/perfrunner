@@ -809,15 +809,11 @@ def syncgateway_delta_sync_load_docs(
     db = f'db-{bucket.split("-")[1]}'
     log_file_name = f'{sgs.log_title}_loaddocs_{worker_id}_{db}.log'
     res_file_name = f'{sgs.log_title}_loaddocs_{worker_id}_{db}.result'
-    if sgs.replication_type == 'PUSH':
-        phosts = '172.23.100.194'
-    else:
-        phosts = get_hosts(cluster, workload_settings)
     params = DELTA_SYNC_LOAD_DOCS_CMD.format(
         ycsb_command=sgs.ycsb_command,
         workload=sgs.workload,
         db=db,
-        hosts=phosts,
+        hosts=get_hosts(cluster, workload_settings),
         delta_sync=sgs.delta_sync,
         threads=sgs.threads_per_instance,
         total_docs=sgs.documents,
@@ -855,15 +851,11 @@ def syncgateway_delta_sync_run_test(
     db = f'db-{bucket.split("-")[1]}'
     log_file_name = f'{sgs.log_title}_runtest_{worker_id}_{db}.log'
     res_file_name = f'{sgs.log_title}_runtest_{worker_id}_{db}.result'
-    if sgs.replication_type == 'PUSH':
-        phosts = '172.23.100.194'
-    else:
-        phosts = get_hosts(cluster, workload_settings)
     params = DELTA_SYNC_RUN_TEST_CMD.format(
         ycsb_command=sgs.ycsb_command,
         workload=sgs.workload,
         db=db,
-        hosts=phosts,
+        hosts=get_hosts(cluster, workload_settings),
         writeallfields=sgs.writeallfields,
         readallfields=sgs.readallfields,
         fieldlength=sgs.fieldlength,

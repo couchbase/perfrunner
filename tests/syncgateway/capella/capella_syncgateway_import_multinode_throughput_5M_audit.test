@@ -34,9 +34,6 @@ kv_endpoints = 16
 ssl_mode = capella
 requestdistribution = uniform
 
-[secondary]
-indexer.settings.storage_mode = memory_optimized
-
 [sgw-audit]
 enabled = true
 

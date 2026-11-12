@@ -33,9 +33,6 @@ workload_instances = 1
 kv_endpoints = 16
 ssl_mode = capella
 
-[secondary]
-indexer.settings.storage_mode = memory_optimized
-
 [syncgateway]
 nodes = 4
 load_threads = 1000

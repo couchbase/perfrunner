@@ -18,9 +18,6 @@ enable_cpu_cores = false
 enable_n2n_encryption = all
 show_cp_version = true
 
-[secondary]
-indexer.settings.storage_mode = memory_optimized
-
 [sgw-audit]
 enabled = true
 

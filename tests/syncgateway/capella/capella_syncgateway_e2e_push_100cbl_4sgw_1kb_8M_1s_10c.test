@@ -20,9 +20,6 @@ config = collections/1bucket_1scope_10collections_basic.json
 [access]
 time = 1200
 
-[secondary]
-indexer.settings.storage_mode = memory_optimized
-
 [syncgateway]
 nodes = 4
 load_threads = 100

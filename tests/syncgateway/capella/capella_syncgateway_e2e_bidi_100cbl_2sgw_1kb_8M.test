@@ -18,9 +18,6 @@ enable_n2n_encryption = all
 time = 1200
 workers = 0
 
-[secondary]
-indexer.settings.storage_mode = memory_optimized
-
 [syncgateway]
 nodes = 2
 load_threads = 100

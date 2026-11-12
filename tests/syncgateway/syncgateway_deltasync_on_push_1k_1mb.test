@@ -47,3 +47,4 @@ replication_type = PUSH
 writeallfields = false
 updatefieldcount = 1
 fieldlength = 100000
+ramdisk_size = 8000

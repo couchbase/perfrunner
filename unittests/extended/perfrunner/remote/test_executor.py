@@ -1,6 +1,13 @@
+import gc
+import os
+import signal
+import socket
 import threading
 import time
+import weakref
 from unittest import TestCase
+
+import paramiko
 
 from perfrunner.remote import executor
 
@@ -150,6 +157,88 @@ class ConnectionPoolTest(TestCase):
         child_session = self.pool.session("h1", self.config)
         self.assertIsNot(parent_session, child_session)
         self.assertFalse(parent_session.closed)
+
+
+class _StubSSHServer(paramiko.ServerInterface):
+    """Accepts any password; every exec exits 0; SFTP is served but supports no operations."""
+
+    def get_allowed_auths(self, username):
+        return "password"
+
+    def check_auth_password(self, username, password):
+        return paramiko.AUTH_SUCCESSFUL
+
+    def check_channel_request(self, kind, chanid):
+        return paramiko.OPEN_SUCCEEDED
+
+    def check_channel_pty_request(self, *args):
+        return True
+
+    def check_channel_exec_request(self, channel, command):
+        def finish():
+            time.sleep(0.05)  # After the exec request is acknowledged
+            channel.send_exit_status(0)
+            channel.close()
+
+        threading.Thread(target=finish, daemon=True).start()
+        return True
+
+
+class ForkedChildTest(TestCase):
+    def test_a_forked_child_leaves_the_parents_connection_working(self):
+        """Forked collectors once reset the parent's connection."""
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        channels = []  # Server side, or their __del__ closes them
+
+        def serve():
+            transport = paramiko.Transport(listener.accept()[0])
+            self.addCleanup(transport.close)
+            transport.add_server_key(paramiko.ECDSAKey.generate())
+            transport.set_subsystem_handler(
+                "sftp", paramiko.SFTPServer, paramiko.SFTPServerInterface
+            )
+            transport.start_server(server=_StubSSHServer())
+            while transport.is_active():
+                channels.append(transport.accept(0.5))
+
+        threading.Thread(target=serve, daemon=True).start()
+
+        def session_factory(host, config, gateway=None):
+            session = executor.SSHSession(host, config, gateway=gateway)
+            session._conn.connect_kwargs.update(allow_agent=False, look_for_keys=False)
+            return session
+
+        pool = executor.ConnectionPool(session_factory)
+        self.addCleanup(pool.close_all)
+        config = executor.SessionConfig(user="perf", password="perf", connect_timeout=5)
+        session = pool.session(f"127.0.0.1:{listener.getsockname()[1]}", config)
+        session.isdir("/")  # Fabric keeps this SFTP channel open
+        # Else the transport thread's last channel, the SFTP one, stays referenced in the child
+        session.run_raw("true")
+        session._conn.transport.channel_timeout = 10  # Fail rather than hang
+        session_ref = weakref.ref(session)  # Only the pool may hold it, as in perfrunner
+        del session
+
+        pid = os.fork()
+        if pid == 0:
+            try:
+                pool.close_all()  # Discards the inherited sessions, as a checkout does
+                gc.collect()
+            finally:
+                os._exit(0)
+        for _ in range(200):
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            self.fail("The forked child hung writing to the parent's connection")
+
+        self.assertEqual(session_ref().run_raw("true").return_code, 0)
 
 
 class SSHSessionTest(TestCase):

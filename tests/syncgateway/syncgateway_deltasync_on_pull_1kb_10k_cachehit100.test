@@ -47,3 +47,4 @@ replication_type = PULL
 writeallfields = false
 updatefieldcount = 1
 deltasync_cachehit_ratio = 100
+ramdisk_size = 8000

@@ -1997,31 +1997,40 @@ def get_sg_logs(host: str, ssh_user: str, ssh_pass: str):
     local(f"sshpass -p {ssh_pass} scp {ssh_user}@{host}:/home/sync_gateway/*logs.tar.gz ./")
 
 
-def get_sg_logs_new(host: str, ssh_user: str, ssh_pass: str):
-    local(
-        f"sshpass -p {ssh_pass} scp {ssh_user}@{host}:/var/tmp/sglogs/syncgateway_logs.tar.gz "
-        f"./{host}_syncgateway_logs.tar.gz"
-    )
+def scp_from_host(host: str, ssh_user: str, ssh_pass: str, remote_path: str, local_path: str):
+    """Copy ``remote_path`` from ``host``, warning instead of aborting on failure.
 
-
-def get_sg_console(host: str, ssh_user: str, ssh_pass: str):
-    with settings(warn_only=True):
+    Host key checking is off, as sshpass fails on new cloud hosts' unknown keys. The password is
+    passed in the environment, which local() doesn't log.
+    """
+    with warn_only(), shell_env(SSHPASS=ssh_pass):
         local(
-            f"sshpass -p {ssh_pass} scp {ssh_user}@{host}:/var/tmp/sg_console* ./{host}_sg_console*"
+            f"sshpass -e scp -o StrictHostKeyChecking=no "
+            f"-o UserKnownHostsFile=/dev/null {ssh_user}@{host}:{remote_path} {local_path}"
         )
 
 
+def get_sg_logs_new(host: str, ssh_user: str, ssh_pass: str):
+    scp_from_host(host, ssh_user, ssh_pass, "/var/tmp/sglogs/syncgateway_logs.tar.gz",
+                  f"./{host}_syncgateway_logs.tar.gz")
+
+
+def get_sg_console(host: str, ssh_user: str, ssh_pass: str):
+    scp_from_host(host, ssh_user, ssh_pass, "/var/tmp/sg_console*", f"./{host}_sg_console*")
+
+
 def get_troublemaker_logs(host: str, ssh_user: str, ssh_pass: str):
-    local(f"sshpass -p {ssh_pass} scp {ssh_user}@{host}:/root/troublemaker.log ./")
+    scp_from_host(host, ssh_user, ssh_pass, "/root/troublemaker.log", "./")
 
 
 def get_default_troublemaker_logs(host: str, ssh_user: str, ssh_pass: str):
-    local(f"sshpass -p {ssh_pass} scp {ssh_user}@{host}:/tmp/Logs/troublemaker-log.txt ./")
+    scp_from_host(host, ssh_user, ssh_pass, "/tmp/Logs/troublemaker-log.txt", "./")
 
 
 def rename_troublemaker_logs(from_host: str):
-    local(f"cp ./troublemaker.log ./{from_host}_troublemaker.log")
-    local('rm ./troublemaker.log')
+    with warn_only():
+        local(f"cp ./troublemaker.log ./{from_host}_troublemaker.log")
+        local('rm ./troublemaker.log')
 
 
 def run_blackholepuller(host: str, clients: int, timeout: int, subprotocolVersion: int,
@@ -2128,52 +2137,6 @@ def remove_sg_bp_logs():
 def remove_sg_newdocpusher_logs():
     local('rm -rf *blackholepuller*')
     local('rm -rf *newdocpush*')
-
-
-def replicate_push(cluster_spec: ClusterSpec, cblite_db: str, sgw_ip: str):
-    if cluster_spec.capella_infrastructure:
-        cmd = (
-            "/root/couchbase-mobile-tools/cblite/build_cmake/cblite "
-            f"push --user guest:guest /root/couchbase-mobile-tools/{cblite_db}.cblite2 "
-            f"wss://{sgw_ip}:4984/db-1"
-        )
-    else:
-        cmd = (
-            "/root/couchbase-mobile-tools/cblite/build_cmake/cblite "
-            f"push --user guest:guest /root/couchbase-mobile-tools/{cblite_db}.cblite2 "
-            f"ws://{sgw_ip}:4984/db-1"
-        )
-    logger.info(f"Running: {cmd}")
-    with quiet():
-        return local(cmd, capture=True)
-
-
-def replicate_pull(cluster_spec: ClusterSpec, cblite_db: str, sgw_ip: str):
-    if cluster_spec.capella_infrastructure:
-        cmd = (
-            "/root/couchbase-mobile-tools/cblite/build_cmake/cblite "
-            f"pull --user guest:guest /root/couchbase-mobile-tools/{cblite_db}.cblite2 "
-            f"wss://{sgw_ip}:4984/db-1"
-        )
-    else:
-        cmd = (
-            "/root/couchbase-mobile-tools/cblite/build_cmake/cblite "
-            f"pull --user guest:guest /root/couchbase-mobile-tools/{cblite_db}.cblite2 "
-            f"ws://{sgw_ip}:4984/db-1"
-        )
-    logger.info(f"Running: {cmd}")
-    with quiet():
-        return local(cmd, capture=True)
-
-
-def start_cblitedb(port: str, db_name: str):
-    cmd = (
-        "nohup /root/couchbase-mobile-tools/cblite/build_cmake/cblite --create serve --port"
-        f" {port} /root/couchbase-mobile-tools/{db_name}.cblite2 &>/dev/null &"
-    )
-    logger.info(f"Running: {cmd}")
-    with lcd('/root/couchbase-mobile-tools/'):
-        local(cmd)
 
 
 def cleanup_cblite_db():

@@ -115,6 +115,9 @@ class Session:
     def close(self):
         """Tear the connection down. Best effort: implementations must never raise."""
 
+    def disown(self):
+        """In a forked child, stop this inherited copy from ever writing to the connection."""
+
 
 class SSHSession(Session):
     """SSH-backed session on Fabric with a persistent, keepalive'd connection."""
@@ -253,6 +256,16 @@ class SSHSession(Session):
             except Exception:
                 pass
 
+    def disown(self):
+        """In a forked child, stop this inherited copy from ever writing to the connection.
+
+        Its cipher state is stale, so any packet it sends, even a garbage collected channel's
+        CHANNEL_CLOSE, makes sshd drop the parent's connection. An inactive transport sends none.
+        """
+        transport = self._conn.transport
+        if transport is not None:
+            transport.active = False
+
 
 @dataclass
 class FakeSession(Session):
@@ -358,11 +371,14 @@ class ConnectionPool:
 
         Forked children inherit the parent's open SSH sockets. Reusing them makes two processes
         read/write one encrypted stream. The parent sees stray replies and the stream can corrupt.
-        Closing them from the child would send SSH disconnects on the parent's socket, so the child
-        simply forgets them and connects fresh. Per-key locks are also recreated as one held by a
-        parent thread at fork time would stay locked forever in the child.
+        Closing them from the child would send SSH messages on the parent's socket, so the child
+        disowns them, as garbage collecting their open channels would too, and connects fresh.
+        Per-key locks are also recreated as one held by a parent thread at fork time would stay
+        locked forever in the child.
         """
         if self._pid != os.getpid():
+            for session in self._sessions.values():
+                session.disown()
             self._sessions.clear()
             self._key_locks = defaultdict(threading.Lock)
             self._pid = os.getpid()
@@ -432,6 +448,8 @@ class ConnectionPool:
 
     def close_all(self):
         with self._lock:
+            # Never close a forked child's copies of the parent's sessions
+            self._discard_inherited_sessions()
             for session in self._sessions.values():
                 self._safe_close(session)
             self._sessions.clear()

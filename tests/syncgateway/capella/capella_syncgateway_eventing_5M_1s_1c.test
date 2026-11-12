@@ -32,9 +32,6 @@ config_file = tests/eventing/config/function_sample_bkt_1s_1c.json
 [access]
 time = 300
 
-[secondary]
-indexer.settings.storage_mode = memory_optimized
-
 [syncgateway]
 nodes = 2
 threads = 200

@@ -3270,17 +3270,31 @@ class MetricHelper:
         throughput = self._parse_sg_throughput(operation)
         return self._metric(throughput, metric_id=metric_id, title=metric_title)
 
-    def avg_sg_cpu_usage(self, title) -> Metric:
+    def avg_sg_cpu_usage(self, title, vcpus: Optional[float] = None) -> Metric:
+        """Report the average vCPUs sync_gateway used, summed over the SGW nodes.
+
+        ``vcpus`` is a value the test measured itself. Otherwise on-prem reads `top` samples, and
+        cloud SGW's own stat, which SGW only refreshes every 60 s.
+        """
         metric_id = f"{self.test_config.name}_Average_sg_cpu_usage"
         metric_title = f"{title}{self._title}"
-        values = self._read_values("sgw_process_vcpus", "syncgateway_cluster_stats")
-        if not values:
-            raise ValueError(
-                "No sgw_process_vcpus samples to report SGW CPU usage from: it needs Sync Gateway "
-                "3.3+, which exposes go_sched_gomaxprocs_threads"
-            )
-        avg_cpu = round(self._mean(values), 2)
-        return self._metric(avg_cpu, metric_id=metric_id, title=metric_title)
+        if vcpus is None and self.cluster_spec.cloud_infrastructure:
+            values = self._read_values("sgw_process_vcpus", "syncgateway_cluster_stats")
+            if not values:
+                raise ValueError(
+                    "No sgw_process_vcpus samples to report SGW CPU usage from: it needs Sync "
+                    "Gateway 3.3+, which exposes go_sched_gomaxprocs_threads"
+                )
+            vcpus = self._mean(values)
+        elif vcpus is None:
+            vcpus = 0
+            nodes = self.test_config.syncgateway_settings.nodes
+            for host in self.cluster_spec.sgw_servers[:nodes]:
+                values = self._read_values("sync_gateway_cpu", "atop", server=host)
+                if not values:
+                    raise ValueError(f"No sync_gateway_cpu samples from {host}")
+                vcpus += self._mean(values) / 100  # top reports 100% per vCPU
+        return self._metric(round(vcpus, 2), metric_id=metric_id, title=metric_title)
 
     def avg_sg_mem_usage(self, title) -> Metric:
         metric_id = f"{self.test_config.name}_Average_sg_memory_usage"

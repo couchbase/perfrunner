@@ -21,9 +21,6 @@ show_cp_version = true
 [collection]
 config = collections/1bucket_1scope_50collections_basic.json
 
-[secondary]
-indexer.settings.storage_mode = memory_optimized
-
 [syncgateway]
 nodes = 2
 threads = 200

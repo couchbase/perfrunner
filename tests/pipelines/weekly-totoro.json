@@ -102,6 +102,9 @@
         {"job": "magma-nvme-remote", "cluster": "magma_nvme_kv_index_n1ql_custom.spec", "test_config": "gsi/vector/rabitq/n1ql_vector_rabitq_latency_recall_1M_1024d_pq128x8_baseline_composite.test", "groups": "P0"},
         {"job": "magma-nvme-remote", "cluster": "magma_nvme_kv_index_n1ql_custom.spec", "test_config": "gsi/vector/rabitq/n1ql_vector_rabitq_latency_recall_1M_1024d_rabitq_bhive.test", "groups": "P0"},
         {"job": "magma-nvme-remote", "cluster": "magma_nvme_kv_index_n1ql_custom.spec", "test_config": "gsi/vector/rabitq/n1ql_vector_rabitq_latency_recall_1M_1024d_rabitq_composite.test", "groups": "P0"},
+        {"job": "magma-nvme-remote", "cluster": "magma_nvme_kv_index_n1ql_custom.spec", "test_config": "gsi/vector/bhive_build_phases/secondary_vector_bhive_build_phases_1M_1024d_cohere_sq8.test", "groups": "P0"},
+        {"job": "magma-nvme-remote", "cluster": "magma_nvme_kv_index_n1ql_custom.spec", "test_config": "gsi/vector/bhive_build_phases/secondary_vector_bhive_build_phases_1M_1024d_cohere_ivf100_sq8.test", "groups": "P0"},
+        {"job": "magma-nvme-remote", "cluster": "magma_nvme_kv_index_n1ql_custom.spec", "test_config": "gsi/vector/bhive_build_phases/secondary_vector_bhive_build_phases_10M_768d_cohere_sq8.test", "groups": "P0"},
         {"job": "composite-nvme", "cluster": "composite.spec", "test_config": "gsi/vector/rabitq/n1ql_vector_rabitq_latency_recall_100M_768d_rabitq_bhive.test", "groups": "P1"},
         {"job": "composite-nvme", "cluster": "composite.spec", "test_config": "n1ql/n1ql_Vector_Latency_throughput_Prepared_statements_100M_128dim_Bhive_encrypted.test", "groups": "P0"},
         {"job": "secondary-plasma", "cluster": "nyx.spec", "test_config": "plasma/secondary_100M_plasma_encrypted.test", "groups": "P1"}

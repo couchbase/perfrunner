@@ -1545,6 +1545,30 @@ class MetricHelper:
         extra = {"category": index_type.lower()} if update_category else None
         return self._metric(value, metric_id=metric_id, title=title, chirality=-1, extra=extra)
 
+    def bhive_build_phase_time(self, seconds: float, phase: str) -> Metric:
+        """Time of one phase of a BHIVE initial index build, in seconds."""
+        metric_id = f"{self.test_config.name}_{phase.lower().replace(' ', '_')}"
+        title = f"{phase} time (sec), {self._title}"
+        return self._metric(
+            round(seconds, 1),
+            metric_id=metric_id,
+            title=title,
+            chirality=-1,
+            extra={"category": "initial"},
+        )
+
+    def bhive_insert_throughput(self, docs_per_sec: float) -> Metric:
+        """Insert throughput of a BHIVE initial index build, in docs/sec."""
+        metric_id = f"{self.test_config.name}_insert_throughput"
+        title = f"Insert throughput (docs/sec), {self._title}"
+        return self._metric(
+            round(docs_per_sec),
+            metric_id=metric_id,
+            title=title,
+            chirality=1,
+            extra={"category": "initial"},
+        )
+
     def get_ddl_time(self,
                      value: float,
                      index_type: str,

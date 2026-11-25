@@ -1,11 +1,14 @@
 import copy
 import csv
 import json
+import math
 import re
 import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from typing import Optional
 
 import numpy
 
@@ -292,6 +295,7 @@ class SecondaryIndexTest(PerfTest):
             build_options = self.batch_build_index_collection_options(self.indexes)
 
             build_start = time.time()
+            self.build_start_time = build_start  # Read by BhiveBuildPhasesTest
             if not self.is_cloud:
                 self.remote.build_secondary_index_collections(
                     self.index_nodes, build_options, self.is_ssl, self.admin_auth,
@@ -2776,6 +2780,155 @@ class CloudInitialVectorSecondaryIndexTest(InitialVectorSecondaryIndexTest):
                 # Never fail the run over a stats read: the KPI has already been
                 # reported by the time this is called.
                 logger.warning(f"Could not collect index stats from {index_node}: {e}")
+
+
+class BhiveBuildPhasesTest(InitialVectorSecondaryIndexTest):
+
+    """Measure the phases of a BHIVE initial index build.
+
+    The phases come from indexer.log, read once the index is ready, and add up to the initial
+    build time. Assumes one index node and one BHIVE index without partitions or replicas.
+    """
+
+    BEFORE_TRAINING = "Before training"
+    TRAINING = "Training"
+    INSERT = "Insert"
+    INSERT_THROUGHPUT = "Insert throughput"
+    GRAPH_BUILD = "Graph build"
+    PHASES = (BEFORE_TRAINING, TRAINING, GRAPH_BUILD)
+
+    TRAINING_DONE_LOG = "Training completed for vector index instance:"
+    BUILD_DONE_LOG = "bhiveSlice: BuildDone."
+    GRAPH_READY_LOG = "Indexer::handleBhiveGraphReady InstId"
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.build_start_time = None
+
+    @staticmethod
+    def parse_log_timestamp(line: str) -> Optional[float]:
+        try:
+            return datetime.fromisoformat(line.split(" ", 1)[0]).timestamp()
+        except ValueError:
+            return None
+
+    @classmethod
+    def calculate_build_phases(
+        cls, lines: list[str], inst_id: str, build_start: Optional[float]
+    ) -> dict[str, float]:
+        """Return the phases (sec) and the insert throughput (docs/sec) found in the log lines.
+
+        Before training: build start -> training start (assumes synced clocks, skipped if < 0).
+        Insert: training completed -> BuildDone. Graph build: BuildDone -> graph ready.
+        """
+        events = sorted(
+            (ts, line) for line in lines if (ts := cls.parse_log_timestamp(line)) is not None
+        )
+        training = [
+            (ts, line)
+            for ts, line in events
+            if cls.TRAINING_DONE_LOG in line and f"instance: {inst_id}," in line
+        ]
+        graph_ready = [
+            ts
+            for ts, line in events
+            if cls.GRAPH_READY_LOG in line and f"InstId {inst_id} " in f"{line} "
+        ]
+
+        phases = {}
+        training_done = graph_done = build_done = None
+
+        if training:
+            training_done, line = training[-1]
+            match = re.search(r"elapsed: (\S+)", line)
+            if match and not math.isnan(elapsed := parse_duration_to_secs(match.group(1))):
+                phases[cls.TRAINING] = elapsed
+                if build_start is not None:
+                    # build_start is client time, training_done is index node time
+                    before = training_done - elapsed - build_start
+                    if before >= 0:
+                        phases[cls.BEFORE_TRAINING] = before
+                    else:
+                        logger.warning(
+                            f"Skipping before training phase ({before:.1f}s): client and index "
+                            "node clocks are out of sync"
+                        )
+        else:
+            logger.warning(f"No training completed log line for index instance {inst_id}")
+
+        if graph_ready:
+            graph_done = graph_ready[-1]
+        else:
+            logger.warning(f"No graph ready log line for index instance {inst_id}")
+
+        # BuildDone has no instance ID: take the first one after training
+        after = training_done if training_done is not None else build_start
+        for ts, line in events:
+            if cls.BUILD_DONE_LOG not in line or (after is not None and ts < after):
+                continue
+            if graph_done is not None and ts > graph_done:
+                break
+            if match := re.search(r"Item count (\d+)", line):
+                build_done = (ts, int(match.group(1)))
+                break
+
+        if build_done is None:
+            logger.warning("No BuildDone log line for the BHIVE index")
+        else:
+            if training_done is not None and (insert := build_done[0] - training_done) > 0:
+                phases[cls.INSERT] = insert
+                phases[cls.INSERT_THROUGHPUT] = build_done[1] / insert
+            if graph_done is not None:
+                phases[cls.GRAPH_BUILD] = graph_done - build_done[0]
+
+        return phases
+
+    def get_index_inst_id(self) -> Optional[str]:
+        index_names = {
+            index
+            for scope_map in self.indexes.values()
+            for collection_map in scope_map.values()
+            for index_map in collection_map.values()
+            for index in index_map
+        }
+        for status in self.rest.get_index_status(self.index_nodes[0]).get("status", []):
+            if status.get("name") in index_names and status.get("instId"):
+                return str(status["instId"])
+        logger.warning(f"No instance ID found for index(es) {index_names}")
+        return None
+
+    def report_build_phases(self):
+        if (inst_id := self.get_index_inst_id()) is None:
+            return
+
+        lines = self.remote.grep_indexer_log(
+            self.index_nodes[0],
+            [self.TRAINING_DONE_LOG, self.BUILD_DONE_LOG, self.GRAPH_READY_LOG],
+        )
+        phases = self.calculate_build_phases(lines, inst_id, self.build_start_time)
+        logger.info(f"BHIVE build phases (sec, docs/sec):\n{pretty_dict(phases)}")
+
+        for phase in self.PHASES + (self.INSERT_THROUGHPUT,):
+            if phase in phases:
+                self.report_kpi(phases[phase], phase)
+
+    def _report_kpi(self, value, index_type, unit="min"):
+        if index_type == self.INSERT_THROUGHPUT:
+            self.reporter.post(*self.metrics.bhive_insert_throughput(value))
+        elif index_type in self.PHASES:
+            self.reporter.post(*self.metrics.bhive_build_phase_time(value, phase=index_type))
+        else:
+            super()._report_kpi(value, index_type, unit=unit)
+
+    def run(self):
+        self.load()
+        self.wait_for_persistence()
+
+        time_elapsed = self.build_secondaryindex()
+        self.report_kpi(time_elapsed, "Initial")
+
+        self.report_build_phases()
+        self.print_index_disk_usage(heap_profile=False)
 
 
 class VectorSecondaryIndexingScanTest(SecondaryIndexingScanTest, InitialVectorSecondaryIndexTest):

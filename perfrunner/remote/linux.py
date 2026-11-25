@@ -929,6 +929,17 @@ class RemoteLinux(Remote):
         logger.info(f"Killing following process on index node: {process}")
         run(f"killall {process}", warn_only=True)
 
+    def grep_indexer_log(self, host: str, patterns: list[str]) -> list[str]:
+        """Return the lines of indexer.log, rotated logs included, that contain any pattern."""
+        logdir = f"{self.get_install_dir(host)}/var/lib/couchbase/logs"
+        expressions = " ".join(f"-e {quote(pattern)}" for pattern in patterns)
+        with settings(host_string=host):
+            out = run(
+                f"zgrep -h -F {expressions} {logdir}/indexer.log* 2>/dev/null || true",
+                warn_only=True,
+            )
+        return [line for line in out.splitlines() if line.strip()]
+
     def change_owner(self, host, path, owner='couchbase'):
         with settings(host_string=host):
             run(f"chown -R {owner}:{owner} {path}")

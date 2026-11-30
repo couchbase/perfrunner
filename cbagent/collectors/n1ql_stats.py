@@ -10,6 +10,9 @@ class N1QLStats(CouchbaseCollector):
         samples = self.get_http(path="/pools/default/buckets/@query/stats")
         stats = {}
         for metric, values in samples['op']['samples'].items():
+            # A cluster without the query service (e.g. a columnar cluster) returns no samples
+            if not values:
+                continue
             metric = metric.replace('/', '_')
             stats[metric] = values[-1]  # only the most recent sample
         return stats

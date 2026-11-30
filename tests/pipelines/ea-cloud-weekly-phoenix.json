@@ -19,6 +19,18 @@
             "cluster": "ec2_4s_0c_selfmg_columnar_arm_m7gd_2xlarge.spec",
             "analytics_test_config": "cloud/analytics/ch2pp64_ea_aws_4n_4000w_s3_cbo_with_index.test",
             "groups": "P0"
+        },
+        {
+            "job": "EnterpriseAnalyticsCloudWeekly",
+            "cluster": "ec2_4s_0c_selfmg_columnar_arm_m7gd_2xlarge.spec",
+            "analytics_test_config": "cloud/analytics/ch2_ea_aws_4n_5000w_s3_cbo_with_index.test",
+            "groups": "P0"
+        },
+        {
+            "job": "EnterpriseAnalyticsCloudWeekly",
+            "cluster": "ec2_8s_0c_selfmg_columnar_arm_m7gd_2xlarge.spec",
+            "analytics_test_config": "cloud/analytics/ch2pp64_ea_aws_8n_4000w_s3_cbo_with_index.test",
+            "groups": "P0"
         }
     ],
     "AWS_2": [
@@ -69,6 +81,18 @@
             "cluster": "ec2_4s_0c_selfmg_columnar_arm_m7gd_2xlarge.spec",
             "analytics_test_config": "cloud/analytics/ch2pp64_ea_aws_4n_4000w_s3_no_cbo_no_index.test",
             "groups": "P0"
+        },
+        {
+            "job": "EnterpriseAnalyticsCloudWeekly3",
+            "cluster": "ec2_4s_0c_selfmg_columnar_arm_m7gd_2xlarge.spec",
+            "analytics_test_config": "cloud/analytics/ch2_ea_aws_4n_5000w_s3_no_cbo_no_index.test",
+            "groups": "P0"
+        },
+        {
+            "job": "EnterpriseAnalyticsCloudWeekly3",
+            "cluster": "ec2_4s_0c_selfmg_columnar_arm_m7gd_2xlarge.spec",
+            "analytics_test_config": "cloud/analytics/ch2pp64_ea_aws_4n_4000w_s3_no_cbo_with_index.test",
+            "groups": "P0"
         }
     ],
     "AZURE_1": [
@@ -90,6 +114,12 @@
             "job": "EnterpriseAnalyticsAzureWeekly",
             "cluster": "azure_4s_0c_selfmg_columnar_arm_standard_d8pds_v6.spec",
             "analytics_test_config": "cloud/analytics/ch2pp64_ea_azure_4n_4000w_azblob_cbo_with_index.test",
+            "groups": "P0"
+        },
+        {
+            "job": "EnterpriseAnalyticsAzureWeekly",
+            "cluster": "azure_8s_0c_selfmg_columnar_arm_standard_d8pds_v6.spec",
+            "analytics_test_config": "cloud/analytics/ch2pp64_ea_azure_8n_4000w_azblob_cbo_with_index.test",
             "groups": "P0"
         }
     ],
@@ -140,6 +170,12 @@
             "job": "EnterpriseAnalyticsAzureWeekly3",
             "cluster": "azure_4s_0c_selfmg_columnar_arm_standard_d8pds_v6.spec",
             "analytics_test_config": "cloud/analytics/ch2pp64_ea_azure_4n_4000w_azblob_no_cbo_no_index.test",
+            "groups": "P0"
+        },
+        {
+            "job": "EnterpriseAnalyticsAzureWeekly3",
+            "cluster": "azure_4s_0c_selfmg_columnar_arm_standard_d8pds_v6.spec",
+            "analytics_test_config": "cloud/analytics/ch2pp64_ea_azure_4n_4000w_azblob_no_cbo_with_index.test",
             "groups": "P0"
         }
     ]

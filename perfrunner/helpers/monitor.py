@@ -1946,6 +1946,38 @@ class Monitor:
             timeout_secs=timeout_secs,
         )
 
+    def wait_for_columnar_instance_scale(
+        self,
+        instance_id: str,
+        num_nodes: int,
+        poll_interval_secs: Optional[int] = None,
+        timeout_secs: Optional[int] = None,
+    ):
+        # The node count reaches the target as soon as the request is accepted, so also wait for
+        # "healthy".
+        poll_interval_secs = poll_interval_secs or self.POLLING_INTERVAL_ANALYTICS
+        timeout_secs = timeout_secs or self.TIMEOUT
+
+        logger.info(f"Waiting for columnar instance {instance_id} to scale to {num_nodes} nodes...")
+        t0 = time.time()
+        while time.time() - t0 < timeout_secs:
+            time.sleep(poll_interval_secs)
+
+            state = self.rest.get_instance_info(instance_id).get("data", {}).get("state")
+            num_current_nodes = len(self.rest.get_instance_nodes(instance_id))
+            logger.info(
+                f"Columnar instance {instance_id}: state={state}, nodes={num_current_nodes}"
+            )
+
+            if state == "healthy" and num_current_nodes == num_nodes:
+                logger.info(f"Columnar instance {instance_id} scaled to {num_nodes} nodes")
+                return
+
+        logger.interrupt(
+            f"Timed out after {timeout_secs} seconds waiting for columnar instance "
+            f"{instance_id} to scale to {num_nodes} nodes."
+        )
+
     def wait_for_columnar_remote_link_ready(
         self,
         instance_id: str,

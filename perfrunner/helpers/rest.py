@@ -3150,6 +3150,29 @@ class CapellaColumnarRestHelper(CapellaRestBase):
         resp = self.columnar_client.turn_off_instance(self.tenant_id, self.project_id, instance_id)
         resp.raise_for_status()
 
+    def get_instance_nodes(self, instance_id: str) -> list[str]:
+        resp = self.columnar_client.get_columnar_nodes(instance_id)
+        resp.raise_for_status()
+        nodes = []
+        for node in resp.json():
+            services = ",".join(service["type"] for service in node["config"]["services"])
+            nodes.append(f"{node['config']['hostname']}:{services}")
+        return nodes
+
+    def scale_instance(self, instance_id: str, nodes: int):
+        # The update call needs the full definition, so name and description are sent back as-is.
+        instance = self.get_instance_info(instance_id).get("data", {})
+        logger.info(f"Scaling columnar instance {instance_id} to {nodes} nodes")
+        resp = self.columnar_client.update_columnar_instance(
+            self.tenant_id,
+            self.project_id,
+            instance_id,
+            instance.get("name", ""),
+            instance.get("description", ""),
+            nodes,
+        )
+        resp.raise_for_status()
+
     def create_capella_remote_link(self, instance_id: str, link_name: str, prov_cluster_id: str):
         logger.info(
             f'Creating remote link "{link_name}" for instance {instance_id} '

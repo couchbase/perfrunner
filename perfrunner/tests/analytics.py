@@ -64,6 +64,7 @@ from perfrunner.settings import (
 from perfrunner.tests import PerfTest
 from perfrunner.tests.rebalance import (
     CapellaRebalanceKVTest,
+    CapellaRebalanceTest,
     DynamicServiceRebalanceTest,
     RebalanceTest,
 )
@@ -2281,6 +2282,44 @@ class AnalyticsDynamicServiceRebalanceTest(AnalyticsRebalanceTest, DynamicServic
 
 class CapellaAnalyticsRebalanceTest(AnalyticsRebalanceTest, CapellaRebalanceKVTest):
     pass
+
+
+class CapellaColumnarRebalanceTest(AnalyticsRebalanceTest, CapellaRebalanceTest):
+    """Resize a Columnar instance through the control plane, not ns_server."""
+
+    @property
+    def columnar_clusters(self) -> list[tuple[int, str]]:
+        # A remote-link spec also has a provisioned KV cluster, which is not resized.
+        prov_cluster = self.cluster_spec.prov_cluster_in_columnar_test
+        return [
+            (i, name)
+            for i, (name, _) in enumerate(self.cluster_spec.clusters)
+            if name != prov_cluster
+        ]
+
+    @timeit
+    def _rebalance(self, *args, **kwargs):
+        initial_nodes = self.test_config.cluster.initial_nodes
+        nodes_after = self.rebalance_settings.nodes_after
+
+        for instance_id, (cluster_idx, _) in zip(self.rest.instance_ids, self.columnar_clusters):
+            if initial_nodes[cluster_idx] == nodes_after[cluster_idx]:
+                continue
+
+            self.rest.scale_instance(instance_id, nodes_after[cluster_idx])
+            self.monitor.wait_for_columnar_instance_scale(instance_id, nodes_after[cluster_idx])
+
+    def update_cluster_configs(self):
+        for instance_id, (_, cluster_name) in zip(self.rest.instance_ids, self.columnar_clusters):
+            nodes = self.rest.get_instance_nodes(instance_id)
+            logger.info(f"Cluster nodes for instance {instance_id}: {pretty_dict(nodes)}")
+            self.cluster_spec.config.set("clusters", cluster_name, "\n" + "\n".join(nodes))
+
+        self.cluster_spec.update_spec_file()
+
+    def is_balanced(self) -> bool:
+        # wait_for_columnar_instance_scale has already seen the target node count.
+        return True
 
 
 class ConnectTest(AnalyticsTest):

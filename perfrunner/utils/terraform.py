@@ -1247,6 +1247,8 @@ class CapellaProvisionedDeployer(CloudVMDeployer):
 
                 if infra_spec.capella_backend == 'aws':
                     server_group['disk']['iops'] = int(node_group_config.get('iops', 3000))
+                elif infra_spec.capella_backend == 'gcp' and storage_class == 'hyperdisk-balanced':
+                    server_group['disk']['iops'] = int(node_group_config['iops'])
 
                 server_list.append(server_group)
 

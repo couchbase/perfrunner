@@ -189,6 +189,7 @@ class SecondaryIndexTest(PerfTest):
             passphrase=self.test_config.restore_settings.passphrase,
             filter_keys=self.test_config.restore_settings.filter_keys,
             env_vars=self.test_config.restore_settings.env_vars,
+            watchdog_timeout=self.test_config.restore_settings.watchdog_timeout,
         )
         self.wait_for_persistence()
 

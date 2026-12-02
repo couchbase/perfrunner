@@ -1,8 +1,12 @@
+import json
 import os
 import posixpath
+import re
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import copy_context
 from pathlib import Path
 from shlex import quote
 from typing import Any, Literal, Optional
@@ -32,6 +36,8 @@ from perfrunner.remote.api import (
     run,
     settings,
     shell_env,
+    show,
+    warn_only,
 )
 from perfrunner.remote.context import (
     all_clients,
@@ -48,6 +54,11 @@ from perfrunner.remote.context import (
 )
 from perfrunner.settings import CH2, CBProduct, CH2ConnectionSettings, ClusterSpec
 
+# Seconds a SIGABRT-ed cbbackupmgr gets to write its goroutine dump before SIGKILL. The dump
+# streams over SSH slowly and is usually cut short, but cbbackupmgr's own goroutines (main, the
+# S3 and KV workers) come first. The tail is copies of gocbcore's KV retry sleep: 300s added 15k
+# of those and nothing else (Cloud-DGM-Tester/337 vs /338).
+RESTORE_WATCHDOG_KILL_WAIT = 60
 
 class RemoteLinux(Remote):
 
@@ -1441,6 +1452,7 @@ class RemoteLinux(Remote):
         filter_keys: Optional[str] = None,
         include_data: Optional[str] = None,
         env_vars: dict[str, str] = {},
+        watchdog_timeout: int = 0,
     ):
         logger.info(f"Restore from {archive or cluster_spec.backup}")
 
@@ -1461,6 +1473,7 @@ class RemoteLinux(Remote):
             filter_keys,
             include_data,
             env_vars,
+            watchdog_timeout,
         )
 
     @master_client
@@ -1482,6 +1495,7 @@ class RemoteLinux(Remote):
         filter_keys: Optional[str] = None,
         include_data: Optional[str] = None,
         env_vars: dict[str, str] = {},
+        watchdog_timeout: int = 0,
     ):
         restore_to_capella = cluster_spec.capella_infrastructure
         use_tls = use_tls or restore_to_capella
@@ -1524,8 +1538,146 @@ class RemoteLinux(Remote):
             cmd = f"./opt/couchbase/bin/cbbackupmgr restore --force-updates {' '.join(flags)}"
 
             logger.info(f"Running: {cmd}\nEnv: {pretty_dict(env_vars)}")
-            with shell_env(**env_vars):
+            watchdog = self._restore_watchdog(
+                watchdog_timeout, obj_staging_dir, archive or cluster_spec.backup, obj_region
+            )
+            with shell_env(**env_vars), watchdog:
                 run(cmd)
+
+    @contextmanager
+    def _restore_watchdog(
+        self,
+        timeout: int,
+        staging_dir: Optional[str],
+        archive: str = "",
+        obj_region: Optional[str] = None,
+    ):
+        """Collect evidence and stop cbbackupmgr if the restore outlives ``timeout`` seconds.
+
+        A hung restore otherwise holds the job until Jenkins aborts it, and teardown then destroys
+        the client along with any trace of why. Off when ``timeout`` is 0.
+        """
+        if not timeout:
+            yield
+            return
+
+        fired = threading.Event()
+        stopped_pids = []
+
+        def on_timeout():
+            fired.set()
+            stopped_pids.extend(self._diagnose_hung_restore(timeout, staging_dir))
+
+        # The timer thread must target the same host as the restore, which lives in contextvars
+        timer = threading.Timer(timeout, copy_context().run, args=(on_timeout,))
+        timer.daemon = True
+        timer.start()
+        try:
+            # Output is hidden by default and a failure only reports its tail, which would cut
+            # the goroutine dump SIGABRT makes cbbackupmgr print. Log the output in full instead.
+            with show("output"):
+                yield
+        finally:
+            timer.cancel()
+            if fired.is_set():
+                timer.join(timeout=RESTORE_WATCHDOG_KILL_WAIT + 60)
+                if stopped_pids:
+                    self._release_s3_archive_locks(archive, obj_region, stopped_pids)
+                logger.error(
+                    f"cbbackupmgr restore was stopped by the watchdog after {timeout}s. "
+                    "Diagnostics, and the goroutine dump if cbbackupmgr printed one, "
+                    "are logged above"
+                )
+
+    def _diagnose_hung_restore(self, timeout: int, staging_dir: Optional[str]) -> list[str]:
+        """Log what a stuck cbbackupmgr is doing, then SIGABRT it for a Go goroutine dump.
+
+        Returns the PIDs it stopped. Never prints cbbackupmgr's command line: it carries the
+        cluster password.
+        """
+        logger.error(
+            f"cbbackupmgr restore still running after {timeout}s, collecting diagnostics"
+        )
+        with show("output"), warn_only():
+            pids = run("pgrep -x cbbackupmgr", pty=False).split()
+            if not pids:
+                logger.error("No cbbackupmgr process found on the client")
+                return []
+            pid_list = ",".join(pids)
+            pid_args = " ".join(pids)
+
+            # D = blocked on disk, S = sleeping (waiting on network or a lock)
+            run(f"ps -o pid,stat,etime,time,pcpu,rss,nlwp,wchan:32 -p {pid_list}", pty=False)
+            # Counters that do not move between the two reads mean no progress at all
+            io_files = " ".join(f"/proc/{pid}/io" for pid in pids)
+            run(f"cat {io_files}; sleep 10; cat {io_files}", pty=False)
+            # Who it is talking to (S3 or the cluster) and whether data is stuck in the queues
+            pid_regex = "|".join(pids)
+            run(f"ss -tnpoi | grep -E -A1 'pid=({pid_regex}),'", pty=False)
+            run("free -m; dmesg -T | tail -n 30", pty=False)
+            if staging_dir:
+                run(f"df -h {staging_dir}; du -sh {staging_dir}", pty=False)
+                run(
+                    f"find {staging_dir} -name '*.log' -printf '%T@ %p\\n' | sort -n | tail -1"
+                    " | cut -d' ' -f2- | xargs -r tail -n 200",
+                    pty=False,
+                )
+
+            # Not SIGQUIT: cbbackupmgr handles it itself, so it neither dumps nor exits
+            # (Cloud-DGM-Tester/335). An unhandled SIGABRT makes the Go runtime print every
+            # goroutine's stack to stderr and exit.
+            logger.error(f"Sending SIGABRT to cbbackupmgr ({pid_args}) for a goroutine dump")
+            run(f"kill -ABRT {pid_args}", pty=False)
+            # Make sure it is gone so the restore's run() returns
+            run(
+                f"for i in $(seq {RESTORE_WATCHDOG_KILL_WAIT}); do "
+                f"kill -0 {pid_args} 2>/dev/null || {{ echo 'cbbackupmgr exited after SIGABRT'; "
+                f"exit 0; }}; sleep 1; done; "
+                f"echo 'cbbackupmgr still running {RESTORE_WATCHDOG_KILL_WAIT}s after SIGABRT, "
+                f"sending SIGKILL'; kill -KILL {pid_args}",
+                pty=False,
+            )
+        return pids
+
+    def _release_s3_archive_locks(self, archive: str, obj_region: Optional[str], pids: list[str]):
+        """Delete the archive locks held by the cbbackupmgr processes the watchdog stopped.
+
+        A killed cbbackupmgr cannot remove its lock-<uuid>.lk from the archive, and every later
+        restore from that archive then fails with "already holds the lock" (Cloud-DGM-Tester/336).
+        cbbackupmgr will not clear it, since it cannot tell whether a process on another host is
+        alive. Only a lock naming this client and one of ``pids`` is deleted, never another
+        client's.
+        """
+        if not archive.startswith("s3://"):
+            return
+        root = f"{archive.rstrip('/')}/"
+        aws = self._awscli()
+        region = f" --region {obj_region}" if obj_region else ""
+
+        with show("output"), warn_only():
+            # cbbackupmgr records os.Hostname(), which is what hostname(1) prints
+            hostname = run("hostname", pty=False).strip()
+            listing = run(f"{aws} s3 ls {root}{region}", pty=False)
+            for name in re.findall(r"\s(lock-[\w-]+\.lk)\s*$", listing, re.MULTILINE):
+                url = f"{root}{name}"
+                body = run(f"{aws} s3 cp {url} -{region}", pty=False)
+                try:
+                    owner = json.loads(body)
+                except ValueError:
+                    logger.warning(f"Not touching {url}: unreadable lock {body!r}")
+                    continue
+                if owner.get("hostname") == hostname and str(owner.get("pid")) in pids:
+                    logger.info(f"Deleting {url}, left behind by the stopped cbbackupmgr")
+                    run(f"{aws} s3 rm {url}{region}", pty=False)
+                else:
+                    logger.warning(f"Not touching {url}: held by another client ({owner})")
+
+    def _awscli(self) -> str:
+        """Prefer the awscli installed in the perfrunner venv, fall back to the system one."""
+        has_venv_awscli = run(
+            "env/bin/python3 -c 'import awscli'", quiet=True, warn_only=True
+        ).succeeded
+        return "env/bin/python3 -m awscli" if has_venv_awscli else "aws"
 
     def _delete_s3_repo_logs(
         self,
@@ -1539,11 +1691,7 @@ class RemoteLinux(Remote):
         if not (logs_url := s3_repo_logs_url(archive, repo)):
             return
 
-        # Prefer the awscli installed in the perfrunner venv, fall back to the system one
-        has_venv_awscli = run(
-            "env/bin/python3 -c 'import awscli'", quiet=True, warn_only=True
-        ).succeeded
-        aws = "env/bin/python3 -m awscli" if has_venv_awscli else "aws"
+        aws = self._awscli()
         region = f" --region {obj_region}" if obj_region else ""
 
         with shell_env(**env_vars):

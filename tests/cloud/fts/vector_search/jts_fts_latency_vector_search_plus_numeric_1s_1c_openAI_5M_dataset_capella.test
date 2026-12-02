@@ -61,6 +61,7 @@ aws_credential_path = /root/.ssh
 backup_storage = s3://fts-vector-openai-5m-1536dim
 use_csp_specific_archive = True
 backup_repo = fts_openai_large_5m_1536_dims
+watchdog_timeout = 1800
 threads = 8
 use_tls = 1
 

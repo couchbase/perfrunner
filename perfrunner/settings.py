@@ -3130,6 +3130,7 @@ class RestoreSettings(CbbackupmgrSettings):
     IMPORT_FILE = ""
     THREADS = 16
     MAP_DATA = None
+    WATCHDOG_TIMEOUT = 0
 
     def __init__(self, options):
         super().__init__(options)
@@ -3142,6 +3143,8 @@ class RestoreSettings(CbbackupmgrSettings):
         self.map_data = options.get("map_data", self.MAP_DATA)
         self.use_csp_specific_archive = bool(options.get("use_csp_specific_archive", 0))
         self.filter_keys = options.get("filter_keys", None)
+        # Seconds before a still-running cbbackupmgr restore is diagnosed and stopped, 0 = off
+        self.watchdog_timeout = int(options.get("watchdog_timeout", self.WATCHDOG_TIMEOUT))
 
     def __str__(self) -> str:
         return str(self.__dict__)

@@ -568,6 +568,7 @@ class FTSTest(JTSTest):
             encrypted=self.test_config.restore_settings.encrypted,
             passphrase=self.test_config.restore_settings.passphrase,
             env_vars=self.test_config.restore_settings.env_vars,
+            watchdog_timeout=self.test_config.restore_settings.watchdog_timeout,
         )
         self.wait_for_persistence()
         if self.test_config.collection.collection_map:

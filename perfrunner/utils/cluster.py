@@ -170,6 +170,7 @@ def main():
     cm.set_query_settings()
     cm.set_analytics_settings()
     cm.set_x509_certificates()
+    cm.set_jwt_auth()
     cm.set_min_tls_version()
     cm.set_cipher_suite()
     cm.wait_until_healthy()

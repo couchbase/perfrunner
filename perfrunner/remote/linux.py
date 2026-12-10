@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 import paramiko
 
 from logger import logger
+from perfrunner.helpers.jwt_auth import JWTIssuer
 from perfrunner.helpers.misc import (
     pretty_dict,
     s3_repo_logs_url,
@@ -71,6 +72,11 @@ class RemoteLinux(Remote):
     PROCESS_PATTERNS = ('cbas', )
 
     LINUX_PERF_DELAY = 30
+
+    JWKS_REMOTE_DIR = "/tmp/perfrunner_jwks"
+    JWKS_SERVER = (
+        f"http.server {JWTIssuer.JWKS_PORT} --bind 127.0.0.1 --directory {JWKS_REMOTE_DIR}"
+    )
 
     CB_DIRS = {
         CBProduct.COUCHBASE_SERVER: "/opt/couchbase",
@@ -1159,6 +1165,44 @@ class RemoteLinux(Remote):
         ):
             put(path, f"{worker_home}/perfrunner/{path}")
         run(f"chmod 600 {worker_home}/perfrunner/{SSLCertificate.CLIENT_KEY_PATH}")
+
+    @all_clients
+    def cloud_put_jwt_tokens(self, worker_home: str):
+        """Upload the JWTs to the same relative path as on the driver."""
+        remote_path = f"{worker_home}/perfrunner/{JWTIssuer.TOKENS_PATH}"
+        # Renamed into place, so a workload that is starting never reads half a file.
+        put(JWTIssuer.TOKENS_PATH, f"{remote_path}.partial")
+        run(f"chmod 600 {remote_path}.partial && mv -f {remote_path}.partial {remote_path}")
+
+    @all_servers
+    def start_jwks_server(self, jwks_path: str):
+        """Serve the JWKS on localhost, where each node's ns_server fetches it from."""
+        if run("command -v python3", quiet=True, warn_only=True).failed:
+            logger.interrupt(
+                "python3 is needed on the cluster nodes to serve the JWKS. "
+                "Install it, or set jwt_key_source = pem in the [cluster] section."
+            )
+        self._kill_jwks_server()
+        run(f"mkdir -p {self.JWKS_REMOTE_DIR}")
+        put(jwks_path, f"{self.JWKS_REMOTE_DIR}/{JWTIssuer.JWKS_FILENAME}")
+        logger.info(f"Starting JWKS server at {JWTIssuer.JWKS_URI}")
+        run(f"nohup python3 -m {self.JWKS_SERVER} &>/tmp/jwks_server.log &", pty=False)
+        fetch = f"curl -sf --retry 5 --retry-connrefused -o /dev/null {JWTIssuer.JWKS_URI}"
+        if run(fetch, quiet=True, warn_only=True).failed:
+            logger.interrupt(
+                f"The JWKS server did not start on {env.host_string}; "
+                "see /tmp/jwks_server.log on that node."
+            )
+
+    @all_servers
+    def stop_jwks_server(self):
+        logger.info("Stopping JWKS server")
+        self._kill_jwks_server()
+
+    def _kill_jwks_server(self):
+        # Matches this server's full command line only. The brackets keep pkill from matching
+        # the shell that runs it.
+        run(f"pkill -f '[h]{self.JWKS_SERVER[1:]}'", quiet=True, warn_only=True)
 
     @all_clients
     def cloud_put_scanfile(self, file, file_path):

@@ -14,6 +14,7 @@ from perfrunner.helpers.config_files import (
     LoadBalancerControllerFile,
     record_time,
 )
+from perfrunner.helpers.jwt_auth import JWTIssuer
 from perfrunner.helpers.memcached import MemcachedHelper
 from perfrunner.helpers.misc import (
     SGPortRange,
@@ -32,7 +33,13 @@ from perfrunner.helpers.rest import RestHelper
 from perfrunner.helpers.server import ServerInfoManager
 from perfrunner.helpers.x509 import SSLCertificate
 from perfrunner.remote.kubernetes import RemoteKubernetes
-from perfrunner.settings import ClientCertAuthState, ClusterSpec, CRLMode, TestConfig
+from perfrunner.settings import (
+    ClientCertAuthState,
+    ClusterSpec,
+    CRLMode,
+    JWTKeySource,
+    TestConfig,
+)
 
 
 class ClusterManager:
@@ -297,6 +304,10 @@ class DefaultClusterManager(ClusterManagerBase):
     # The first totoro build with every CRL endpoint that the CRL setup calls. Earlier builds
     # answer them with a 404, which the REST helpers retry for minutes before failing.
     CRL_MIN_BUILD = (8, 1, 0, 2499)
+
+    # The first totoro build that accepts JWTs without developer preview mode.
+    JWT_MIN_BUILD = (8, 1, 0, 1040)
+    JWT_CHECK_TOKEN_LIFETIME = 600  # seconds
 
     def set_data_path(self):
         for server in self.cluster_spec.servers:
@@ -1003,6 +1014,40 @@ class DefaultClusterManager(ClusterManagerBase):
                 # self.rest drives the rest of the deploy sequence, and once clientCertAuth is
                 # mandatory its HTTPS calls need the client certificate attached.
                 self.rest.client_cert = SSLCertificate.client_cert_pair()
+
+    def set_jwt_auth(self):
+        """Register this run's JWT issuer and user on every cluster when a phase uses JWT."""
+        if not self.test_config.uses_jwt:
+            return
+
+        if self.is_community:
+            logger.interrupt("ssl_mode = jwt needs Enterprise Edition, which has /settings/jwt")
+        if self.build_tuple < self.JWT_MIN_BUILD:
+            logger.interrupt(
+                f"ssl_mode = jwt needs build {self.JWT_MIN_BUILD} or later, which accepts JWTs "
+                f"without developer preview mode (cluster build {self.build_tuple})"
+            )
+        if self.test_config.cluster.client_cert_auth_state is ClientCertAuthState.MANDATORY:
+            logger.interrupt(
+                "client_cert_auth_state = mandatory rejects the certificate-less TLS of a phase "
+                "with ssl_mode = jwt"
+            )
+
+        key_source = self.test_config.cluster.jwt_key_source
+        issuer = JWTIssuer()
+        issuer.generate_key()
+        if key_source is JWTKeySource.JWKS_URI:
+            # Has to be up before the issuer is registered: the nodes fetch the keys right away.
+            self.remote.start_jwks_server(issuer.generate_jwks())
+        settings = issuer.settings(key_source.value)
+        for master in self.cluster_spec.masters:
+            self.rest.set_jwt_settings(master, settings)
+            # Same role as the administrator the password baseline runs as.
+            self.rest.add_external_rbac_user(master, JWTIssuer.USERNAME, ["admin"])
+            # Fail here rather than after the load, if the cluster does not accept the tokens.
+            self.rest.verify_jwt(
+                master, issuer.sign(int(time.time()) + self.JWT_CHECK_TOKEN_LIFETIME)
+            )
 
     def configure_crl(
         self, rest: RestHelper, master: str, cluster_nodes: list[str], crl_settings: dict

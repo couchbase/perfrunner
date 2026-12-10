@@ -2,11 +2,15 @@
 
 import subprocess
 import sys
+import tempfile
 import textwrap
 from datetime import timedelta
 from pathlib import Path
+from time import time
 from unittest import TestCase
+from unittest.mock import patch
 
+from perfrunner.helpers.jwt_auth import JWTIssuer
 from perfrunner.helpers.x509 import SSLCertificate
 from spring.cbgen_helpers import cluster_args
 
@@ -76,6 +80,64 @@ class ClusterArgsTest(TestCase):
         connstr, _ = cluster_args(120, connstr_params={"kv_pool_size": "4"}, **CREDENTIALS)
 
         self.assertIn("kv_pool_size=4", connstr)
+
+
+class FakeJwtAuthenticator:
+    """Stand-in for the SDK's `JwtAuthenticator`, which only SDK 4.6.0 and later have."""
+
+    def __init__(self, token: str):
+        self.token = token
+
+    def as_dict(self) -> dict:
+        return {"jwt_token": self.token}
+
+
+class JwtClusterArgsTest(TestCase):
+    """Coverage for the connection `cluster_args` builds with `ssl_mode = jwt`.
+
+    The tokens are signed by an issuer in a temporary directory and stand in for the token
+    file of a run, so the tests pass on any SDK 4 version.
+    """
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.issuer = JWTIssuer(output_dir=tmp.name)
+        self.issuer.generate_key()
+
+    def _cluster_args(self, *expiries: int, authenticator=FakeJwtAuthenticator):
+        tokens = sorted((expiry, self.issuer.sign(expiry)) for expiry in expiries)
+        with patch.object(JWTIssuer, "read_tokens", return_value=tokens):
+            with patch("spring.cbgen_helpers.JwtAuthenticator", authenticator):
+                return cluster_args(120, ssl_mode="jwt", **CREDENTIALS)
+
+    def test_ssl_mode_jwt_presents_a_token_over_tls_and_trusts_the_cluster_ca_bundle(self):
+        expires_at = int(time()) + 3600
+
+        connstr, options = self._cluster_args(expires_at)
+
+        self.assertTrue(connstr.startswith("couchbases://1.2.3.4"))
+        self.assertNotIn("sasl_mech_force", connstr)
+        self.assertEqual(JWTIssuer.expiry(authenticator_of(options)["jwt_token"]), expires_at)
+        self.assertEqual(options["trust_store_path"], "root.pem")
+
+    def test_a_token_inside_the_refresh_margin_is_skipped(self):
+        now = int(time())
+        expired = now - 60
+        about_to_expire = now + JWTIssuer.REFRESH_MARGIN - 10
+        usable = now + JWTIssuer.REFRESH_MARGIN + 60
+
+        _, options = self._cluster_args(expired, about_to_expire, usable, usable + 300)
+
+        self.assertEqual(JWTIssuer.expiry(authenticator_of(options)["jwt_token"]), usable)
+
+    def test_no_usable_token_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "has expired"):
+            self._cluster_args(int(time()) + JWTIssuer.REFRESH_MARGIN - 10)
+
+    def test_an_sdk_without_jwt_support_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "needs Python SDK 4.6.0 or later"):
+            self._cluster_args(int(time()) + 3600, authenticator=None)
 
 
 def import_with_fake_sdk(version: str, modules: str) -> subprocess.CompletedProcess:

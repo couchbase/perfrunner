@@ -1124,6 +1124,13 @@ class ClientCertAuthState(CaseInsensitiveEnum):
     MANDATORY = "mandatory"
 
 
+class JWTKeySource(CaseInsensitiveEnum):
+    """A `publicKeySource` of `PUT /settings/jwt`: how the cluster gets the issuer's key."""
+
+    JWKS_URI = "jwks_uri"
+    PEM = "pem"
+
+
 class ClusterSettings:
 
     NUM_BUCKETS = 1
@@ -1152,6 +1159,7 @@ class ClusterSettings:
     ENABLE_CPU_CORES = 'true'
     ENABLE_N2N_ENCRYPTION = None
     CLIENT_CERT_AUTH_STATE = ClientCertAuthState.ENABLE
+    JWT_KEY_SOURCE = JWTKeySource.JWKS_URI
     ENABLE_QUERY_AWR = None
     ENABLE_FUSION = "false"
     QUERY_AWR_BUCKET = 'bucket-1'
@@ -1233,6 +1241,9 @@ class ClusterSettings:
             ClientCertAuthState(v)
             if (v := options.get('client_cert_auth_state'))
             else self.CLIENT_CERT_AUTH_STATE
+        )
+        self.jwt_key_source = (
+            JWTKeySource(v) if (v := options.get('jwt_key_source')) else self.JWT_KEY_SOURCE
         )
 
         self.enable_query_awr = options.get('enable_query_awr',
@@ -1892,6 +1903,7 @@ class PhaseSettings:
     YCSB_INSERTSTART = 0
 
     SSL_MODE = 'none'
+    JWT_TOKEN_LIFETIME = 3600  # seconds
     # Both are generated per run: the CA they trust is regenerated with the cluster
     SSL_AUTH_KEYSTORE = "certificates/x509.keystore"
     SSL_DATA_KEYSTORE = "certificates/data.keystore"
@@ -2202,6 +2214,9 @@ class PhaseSettings:
 
         # SSL settings
         self.ssl_mode = (options.get('ssl_mode', self.SSL_MODE))
+        self.jwt_token_lifetime = int(
+            options.get('jwt_token_lifetime', self.JWT_TOKEN_LIFETIME)
+        )
         self.ssl_keystore_password = SSLCertificate.DEFAULT_STOREPASS
         if self.ssl_mode == 'auth':
             self.ssl_keystore_file = self.SSL_AUTH_KEYSTORE
@@ -5545,6 +5560,23 @@ class TestConfig(Config):
         if base_settings.workload_mix:
             mix = self._get_mixed_phase_settings('access', base_settings)
         return mix
+
+    @property
+    def uses_jwt(self) -> bool:
+        """Whether any load or access phase, mixed ones included, authenticates with a JWT."""
+        phases = [
+            self.load_settings,
+            self.hot_load_settings,
+            self.xattr_load_settings,
+            self.access_settings,
+            self.extra_access_settings,
+            *self.mixed_load_settings,
+            *self.mixed_hot_load_settings,
+            *self.mixed_xattr_load_settings,
+            *self.mixed_access_settings,
+            *self.mixed_extra_access_settings,
+        ]
+        return any(phase.ssl_mode == "jwt" for phase in phases)
 
     @property
     @_configure_phase_settings

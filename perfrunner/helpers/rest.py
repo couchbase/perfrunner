@@ -1325,6 +1325,12 @@ class DefaultRestHelper(RestBase):
             if r.status_code == 200:
                 break
 
+    def add_external_rbac_user(self, host: str, user: str, roles: list[str]):
+        """Give roles to a user that authenticates outside the cluster."""
+        logger.info(f"Adding an external RBAC user: {user}, roles: {roles}")
+        url = self._get_api_url(host=host, path=f"settings/rbac/users/external/{user}")
+        self.put(url=url, data={"roles": ",".join(roles)})
+
     def get_analytics_cluster_info(self, host: str) -> dict:
         url = self._get_api_url(host=host, path='analytics/cluster', plain_port=ANALYTICS_PORT,
                                 ssl_port=ANALYTICS_PORT_SSL)
@@ -1654,6 +1660,18 @@ class DefaultRestHelper(RestBase):
             ]
         }
         self.post(url=api, json=data)
+
+    def set_jwt_settings(self, node: str, settings: dict):
+        """Replace the cluster-wide JWT configuration (PUT /settings/jwt)."""
+        logger.info(f"Updating JWT settings on {node}: {pretty_dict(settings)}")
+        api = self._get_api_url(host=node, path="settings/jwt")
+        self.put(url=api, json=settings)
+
+    def verify_jwt(self, node: str, token: str):
+        """Check that `node` accepts `token` and that its user may read the cluster."""
+        logger.info(f"Verifying JWT authentication on {node}")
+        url = f"https://{node}:{REST_PORT_SSL}/pools/default"
+        self.get(url=url, auth=None, cert=None, headers={"Authorization": f"Bearer {token}"})
 
     def set_crl_settings(self, node: str, settings: dict) -> dict:
         """Update the cluster-wide CRL configuration (POST /settings/crl).

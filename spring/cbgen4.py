@@ -9,7 +9,14 @@ from couchbase.options import QueryOptions
 from couchbase.views import ViewQuery
 from txcouchbase.cluster import TxCluster
 
-from spring.cbgen_helpers import backoff, cluster_args, quiet, time_all, timeit
+from spring.cbgen_helpers import (
+    backoff,
+    cluster_args,
+    quiet,
+    schedule_jwt_refresh,
+    time_all,
+    timeit,
+)
 
 
 class CBAsyncGen4:
@@ -93,14 +100,16 @@ class CBGen4(CBAsyncGen4):
         enable_tracing = (
             kwargs.get("connstr_params", {}).pop("enable_tracing", "false").lower() == "true"
         )
-        self.cluster = Cluster(
-            *cluster_args(
-                self.TIMEOUT,
-                kwargs.get("n1ql_timeout") or self.N1QL_TIMEOUT,
-                enable_tracing,
-                **kwargs,
-            )
+        connection_string, options = cluster_args(
+            self.TIMEOUT,
+            kwargs.get("n1ql_timeout") or self.N1QL_TIMEOUT,
+            enable_tracing,
+            **kwargs,
         )
+        jwt_authenticator = options["authenticator"] if kwargs.get("ssl_mode") == "jwt" else None
+        self.cluster = Cluster(connection_string, options)
+        if jwt_authenticator:
+            schedule_jwt_refresh(self.cluster, jwt_authenticator)
         self.bucket_name = kwargs['bucket']
         self.bucket = None
         self.collections = {}

@@ -1,7 +1,7 @@
 import importlib.metadata
 import random
 from collections import defaultdict
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from threading import Timer
 from time import sleep, time
 from typing import Callable, Optional, Union
@@ -11,6 +11,7 @@ from decorator import decorator
 from requests import HTTPError
 
 from logger import logger
+from perfrunner.helpers.jwt_auth import JWTIssuer
 from perfrunner.helpers.x509 import SSLCertificate
 
 sdk_major_version = int(importlib.metadata.version("couchbase")[0])
@@ -21,6 +22,9 @@ elif sdk_major_version >= 3:
     from couchbase.exceptions import CouchbaseException as CouchbaseError
     from couchbase.exceptions import TemporaryFailException as TemporaryFailError
 
+# Only SDK 4.6.0 and later have it.
+JwtAuthenticator = None
+
 # These moved between SDK 3 and SDK 4, so import them per SDK version.
 if sdk_major_version == 3:
     from couchbase.auth import CertAuthenticator as CertificateAuthenticator
@@ -29,6 +33,11 @@ if sdk_major_version == 3:
 elif sdk_major_version >= 4:
     from couchbase.auth import CertificateAuthenticator, PasswordAuthenticator
     from couchbase.options import ClusterOptions, ClusterTimeoutOptions
+
+    try:
+        from couchbase.auth import JwtAuthenticator
+    except ImportError:
+        pass
 
 
 ClientError = Union[CouchbaseError, HTTPError]
@@ -211,6 +220,7 @@ def cluster_args(
     With `ssl_mode = auth` the connection authenticates with the client certificate this run
     generated, and trusts the CA that signed the cluster's certificates. The other TLS modes
     authenticate with a password, and trust the cluster's CA bundle downloaded to `root.pem`.
+    `ssl_mode = jwt` trusts that same CA bundle, and authenticates with one of this run's tokens.
     """
     scheme = "couchbase"
     cert_path = None
@@ -223,10 +233,32 @@ def cluster_args(
         else:
             cert_path = "root.pem"
         connstr_params.update({"sasl_mech_force": "PLAIN"})
-    elif ssl_mode == "auth":
+    elif ssl_mode in ["auth", "jwt"]:
         scheme = "couchbases"
 
-    if ssl_mode == "auth":
+    extra = {
+        # For large capella clusters with many spring workers starting at once, systemd-resolved
+        # can get overwhelmed and DNS SRV resolution can exceed default 250ms timeout
+        "dns_srv_timeout": timedelta(seconds=10)
+    }
+    if enable_tracing is not None:
+        extra["enable_tracing"] = enable_tracing
+    if ssl_mode == "jwt":
+        if JwtAuthenticator is None:
+            raise RuntimeError(
+                "ssl_mode = jwt needs Python SDK 4.6.0 or later "
+                f"(installed: {importlib.metadata.version('couchbase')}). "
+                "Set python_client in the [clients] section of the test."
+            )
+        # The first token a workload would not have replaced yet. No SASL mechanism is forced:
+        # the SDK picks OAUTHBEARER for a token.
+        usable_from = time() + JWTIssuer.REFRESH_MARGIN
+        tokens = [token for expiry, token in JWTIssuer.read_tokens() if expiry > usable_from]
+        if not tokens:
+            raise RuntimeError(f"Every token in {JWTIssuer.TOKENS_PATH} has expired")
+        authenticator = JwtAuthenticator(tokens[0])
+        extra["trust_store_path"] = "root.pem"
+    elif ssl_mode == "auth":
         authenticator = CertificateAuthenticator(
             cert_path=SSLCertificate.CLIENT_CERT_PATH,
             key_path=SSLCertificate.CLIENT_KEY_PATH,
@@ -241,17 +273,39 @@ def cluster_args(
     if query_timeout:
         timeouts["query_timeout"] = timedelta(seconds=query_timeout)
 
-    extra = {
-        # For large capella clusters with many spring workers starting at once, systemd-resolved
-        # can get overwhelmed and DNS SRV resolution can exceed default 250ms timeout
-        "dns_srv_timeout": timedelta(seconds=10)
-    }
-    if enable_tracing is not None:
-        extra["enable_tracing"] = enable_tracing
-
     host = kwargs.get("host", "localhost")
     connection_string = f"{scheme}://{host}?{parse.urlencode(connstr_params)}"
     options = ClusterOptions(
         authenticator, timeout_options=ClusterTimeoutOptions(**timeouts), **extra
     )
     return connection_string, options
+
+
+def schedule_jwt_refresh(
+    cluster, authenticator: "JwtAuthenticator", delay: Optional[float] = None
+):
+    """Switch `cluster` to the next token shortly before the one `authenticator` holds expires."""
+    expiry = JWTIssuer.expiry(authenticator.as_dict()["jwt_token"])
+
+    def refresh():
+        try:
+            later_tokens = [(exp, token) for exp, token in JWTIssuer.read_tokens() if exp > expiry]
+            if not later_tokens:
+                raise RuntimeError(f"No token in {JWTIssuer.TOKENS_PATH} outlives the one in use")
+            next_expiry, next_token = later_tokens[0]
+            next_authenticator = JwtAuthenticator(next_token)
+            cluster.set_authenticator(next_authenticator)
+        except Exception as e:
+            error_tracker.track("set_authenticator", e)
+            # The token in use is unchanged, so retry soon rather than at the next token's expiry.
+            schedule_jwt_refresh(cluster, authenticator, JWTIssuer.REFRESH_RETRY_DELAY)
+        else:
+            expires_at = datetime.fromtimestamp(next_expiry, timezone.utc)
+            logger.info(f"Switched to a JWT that expires at {expires_at:%H:%M:%S} UTC")
+            schedule_jwt_refresh(cluster, next_authenticator)
+
+    if delay is None:
+        delay = expiry - JWTIssuer.REFRESH_MARGIN - time()
+    timer = Timer(delay, refresh)
+    timer.daemon = True
+    timer.start()

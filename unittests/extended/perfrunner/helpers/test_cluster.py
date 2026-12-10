@@ -1,4 +1,4 @@
-"""REST scope of ClusterManager.set_x509_certificates()."""
+"""REST scope of ClusterManager.set_x509_certificates() and set_jwt_auth()."""
 
 import os
 import tempfile
@@ -6,8 +6,9 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
+from perfrunner.helpers.jwt_auth import JWTIssuer
 from perfrunner.helpers.x509 import SSLCertificate
-from perfrunner.settings import ClientCertAuthState, ClusterSpec, CRLMode
+from perfrunner.settings import ClientCertAuthState, ClusterSpec, CRLMode, JWTKeySource
 
 
 class X509ClusterSetupTest(TestCase):
@@ -311,3 +312,106 @@ class X509ClusterSetupTest(TestCase):
                 ).set_x509_certificates()
 
         self.assertEqual(self.calls, [])
+
+
+class JwtClusterSetupTest(TestCase):
+    """Pin what `set_jwt_auth()` checks before it touches a cluster, and what it then sets up.
+
+    The issuer writes to a temporary directory, and recorders stand in for the REST and remote
+    helpers.
+    """
+
+    def setUp(self):
+        from perfrunner.helpers import cluster as cluster_module
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+
+        class TempIssuer(JWTIssuer):
+            def __init__(self):
+                super().__init__(output_dir=tmp.name)
+
+        self.cluster_module = cluster_module
+        self.addCleanup(setattr, cluster_module, "JWTIssuer", cluster_module.JWTIssuer)
+        cluster_module.JWTIssuer = TempIssuer
+        self.calls = []
+
+    def _manager(
+        self,
+        uses_jwt=True,
+        build_tuple=(8, 5, 0, 1614),
+        is_community=False,
+        client_cert_auth_state="disable",
+        jwt_key_source="jwks_uri",
+    ):
+        def record(name):
+            return lambda *args: self.calls.append((name, *args))
+
+        cm = object.__new__(self.cluster_module.DefaultClusterManager)
+        cm.cluster_spec = SimpleNamespace(masters=["10.0.0.1", "10.0.1.1"])
+        cm.test_config = SimpleNamespace(
+            uses_jwt=uses_jwt,
+            cluster=SimpleNamespace(
+                client_cert_auth_state=ClientCertAuthState(client_cert_auth_state),
+                jwt_key_source=JWTKeySource(jwt_key_source),
+            ),
+        )
+        cm.build_tuple = build_tuple
+        cm.is_community = is_community
+        cm.rest = SimpleNamespace(
+            set_jwt_settings=record("settings"),
+            add_external_rbac_user=record("user"),
+            verify_jwt=record("verify"),
+        )
+        cm.remote = SimpleNamespace(start_jwks_server=record("jwks_server"))
+        return cm
+
+    def _steps(self):
+        return [name for name, *_ in self.calls]
+
+    def test_a_test_without_a_jwt_phase_is_left_alone(self):
+        self._manager(uses_jwt=False, build_tuple=(7, 6, 0, 1000)).set_jwt_auth()
+
+        self.assertEqual(self.calls, [])
+
+    def test_a_build_older_than_the_minimum_fails(self):
+        with self.assertRaises(SystemExit):
+            self._manager(build_tuple=(8, 1, 0, 1039)).set_jwt_auth()
+
+        self.assertEqual(self.calls, [])
+
+    def test_the_minimum_build_is_accepted(self):
+        minimum = self.cluster_module.DefaultClusterManager.JWT_MIN_BUILD
+
+        self._manager(build_tuple=minimum).set_jwt_auth()
+
+        self.assertIn("verify", self._steps())
+
+    def test_mandatory_client_cert_auth_fails(self):
+        with self.assertRaises(SystemExit):
+            self._manager(client_cert_auth_state="mandatory").set_jwt_auth()
+
+        self.assertEqual(self.calls, [])
+
+    def test_community_edition_fails(self):
+        with self.assertRaises(SystemExit):
+            self._manager(is_community=True).set_jwt_auth()
+
+        self.assertEqual(self.calls, [])
+
+    def test_the_jwks_server_is_up_before_each_master_registers_the_issuer(self):
+        self._manager().set_jwt_auth()
+
+        self.assertEqual(self._steps(), ["jwks_server"] + ["settings", "user", "verify"] * 2)
+        self.assertEqual(
+            [args[0] for name, *args in self.calls if name == "settings"],
+            ["10.0.0.1", "10.0.1.1"],
+        )
+        self.assertIn(("user", "10.0.0.1", JWTIssuer.USERNAME, ["admin"]), self.calls)
+
+    def test_a_pem_key_source_needs_no_jwks_server(self):
+        self._manager(jwt_key_source="pem").set_jwt_auth()
+
+        self.assertNotIn("jwks_server", self._steps())
+        settings = [args[1]["issuers"][0] for name, *args in self.calls if name == "settings"]
+        self.assertEqual({issuer["publicKeySource"] for issuer in settings}, {"pem"})

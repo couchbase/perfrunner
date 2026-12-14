@@ -4,7 +4,7 @@ test = perfrunner.tests.continuous_backup.ContinuousBackupPITRTest
 [showfast]
 title = Continuous Backup PITR, 4 nodes x 1 bucket x 104.86M x 1KB, 50/50 R/W, Magma ValueOnly, Encrypted
 component = tools
-category = backup
+category = continuous_backup
 orderby = pitr_restore
 
 [cluster]
@@ -17,12 +17,7 @@ online_cores = 16
 replica_number = 1
 eviction_policy = valueOnly
 backend_storage = magma
-# KMS encryption: [backup] km_key_url/km_region add --encrypted and --km-* flags to the tools.
-# Needs AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY (and AWS_SESSION_TOKEN for STS) on the job,
-# with access to awskms://alias/pitr-perf-test in us-east-1.
 encryption_at_rest = true
-# Server floor is 900s (>= 2x backup interval); 3600 keeps the earliest mutations in
-# retention until replay starts.
 history_seconds = 3600
 
 [memcached_global]
@@ -41,12 +36,10 @@ doc_gen = basic
 [access]
 items = 104857600
 workers = 128
-# cbcontbk setup time lands in the throughput window; 900s keeps it a small share.
 time = 900
 reads = 50
 updates = 50
 throughput = 100000
-# working_set=10: 10% of keys are hot; working_set_access=100: all ops hit them.
 working_set = 10
 working_set_access = 100
 

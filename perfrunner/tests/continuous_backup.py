@@ -91,22 +91,6 @@ class ContinuousBackupPITRTest(ContinuousBackupTest):
                 logger.warning(f"Could not read cmd_set on {server}: {e}")
         return total
 
-    def _get_staging_usage(self) -> float:
-        """Return the size (MB) of the continuous backup staging area across the data nodes."""
-        if not (bucket_uuid := self.rest.get_bucket_uuid(self.master_node, self.bucket)):
-            raise RuntimeError(f"Could not resolve the UUID of bucket {self.bucket}")
-        data_path = self.cluster_spec.data_path or "/data"
-        candidates = [
-            f"{data_path}/data/@continuous_backup/{bucket_uuid}",
-            f"{data_path}/@continuous_backup/{bucket_uuid}",
-            f"/opt/couchbase/var/lib/couchbase/data/@continuous_backup/{bucket_uuid}",
-        ]
-        per_node_mb = {
-            node: self.remote.get_dir_size_mb(node, *candidates) for node in self.data_nodes
-        }
-        logger.info(f"Staging area per node (MB): {per_node_mb}")
-        return sum(per_node_mb.values())
-
     @staticmethod
     def _parse_transfer_stats(output: str) -> tuple[Optional[float], Optional[float]]:
         """Return the MB/s and duration (s) of a tool's successful summary row."""
@@ -201,7 +185,7 @@ class ContinuousBackupPITRTest(ContinuousBackupTest):
             self.cluster.create_collections()
 
     @with_stats
-    def _run_cdc_window(self) -> dict[str, float]:
+    def _run_cdc_window(self):
         """Run the workload while sampling the continuous backup location's growth."""
         cmd_set_before = self._get_total_cmd_set()
         started = time.time()
@@ -226,12 +210,6 @@ class ContinuousBackupPITRTest(ContinuousBackupTest):
 
         self.target_ts = datetime.now(timezone.utc).strftime(TIMESTAMP_FORMAT)
         logger.info(f"Restore target timestamp: {self.target_ts}")
-
-        return {
-            "avg_flush_mb": avg_flush_mb,
-            "avg_flush_secs": avg_flush_secs,
-            "staging_mb": self._get_staging_usage(),
-        }
 
     def _get_continuous_uuid(self) -> str:
         """Return the newest continuous backup directory that has its bucket metadata."""
@@ -296,28 +274,18 @@ class ContinuousBackupPITRTest(ContinuousBackupTest):
         return {
             "snapshot_mb_s": snapshot_mb_s or 0.0,
             "replay_mb_s": replay_mb_s or 0.0,
-            "replay_secs": replay_secs or time.time() - started,
             "total_secs": snapshot_secs + (replay_secs or time.time() - started),
         }
 
-    def _report_kpi(self, cdc: dict, restore: dict, cdc_snapshots: list):
+    def _report_kpi(self, restore: dict):
         kpis = [
-            ("cdc_avg_flush_mb", "Avg size of a continuous backup flush (MB)",
-             cdc["avg_flush_mb"], -1),
-            ("cdc_avg_flush_secs", "Avg time to upload a continuous backup flush (s)",
-             cdc["avg_flush_secs"], -1),
-            ("cdc_staging_mb", "Staging area utilization after the workload (MB)",
-             cdc["staging_mb"], -1),
             ("snapshot_restore_mb_s", "Snapshot restore throughput (MB/s)",
              restore["snapshot_mb_s"], 1),
             ("replay_mb_s", "Restore-continuous throughput (MB/s)", restore["replay_mb_s"], 1),
-            ("replay_secs", "Restore-continuous duration (s)", restore["replay_secs"], -1),
             ("restore_total_secs", "Restore total duration (s)", restore["total_secs"], -1),
         ]
-        for index, (name, title, value, chirality) in enumerate(kpis):
-            # The first three KPIs belong to the workload window, the others to the restore
-            with self.snapshots_of(cdc_snapshots if index < 3 else None):
-                self.reporter.post(*self.metrics.pitr_kpi(name, title, value, chirality))
+        for name, title, value, chirality in kpis:
+            self.reporter.post(*self.metrics.pitr_kpi(name, title, value, chirality))
             logger.info(f"KPI {name}: {value:.2f}")
 
     def run(self):
@@ -328,7 +296,7 @@ class ContinuousBackupPITRTest(ContinuousBackupTest):
         if not self.test_config.bucket.history_seconds:
             raise ValueError("Continuous backup needs [bucket] history_seconds")
 
-        cdc, restore, cdc_snapshots = {}, {}, []
+        restore = {}
         try:
             self.load()
             self.wait_for_persistence()
@@ -341,8 +309,7 @@ class ContinuousBackupPITRTest(ContinuousBackupTest):
                 self.cluster_spec, self.backup_options.km_key_url, self.backup_options.km_region
             )[0]
 
-            cdc = self._run_cdc_window()
-            cdc_snapshots = list(self.cbmonitor_snapshots)
+            self._run_cdc_window()
             logger.info(f"Waiting {self.pitr.workload_drain_wait_secs}s for the CDC backup")
             time.sleep(self.pitr.workload_drain_wait_secs)
 
@@ -355,4 +322,4 @@ class ContinuousBackupPITRTest(ContinuousBackupTest):
             except Exception as e:
                 logger.warning(f"collect_logs() failed: {e}")
 
-        self.report_kpi(cdc, restore, cdc_snapshots)
+        self.report_kpi(restore)

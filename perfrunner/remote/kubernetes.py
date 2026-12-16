@@ -1,7 +1,9 @@
 import base64
 import datetime
+import gzip
 import json
 import os
+import shutil
 import subprocess
 import time
 from typing import Optional, Union
@@ -93,6 +95,18 @@ class RemoteKubernetes(Remote):
 
     def kubectl_exec(self, pod, params):
         return self.k8s_client(f"exec {pod} -- bash -c {params}")
+
+    def copy_from_pod(self, pod: str, src: str, dest: str):
+        # Streams out of the cluster can stall or drop, so copy a compressed file and resume
+        self.kubectl_exec(pod, f"gzip -c {src} > {src}.gz")
+        try:
+            self.k8s_client(f"cp --retries=10 default/{pod}:{src}.gz {dest}.gz")
+        finally:
+            self.kubectl_exec(pod, f"rm -f {src}.gz")
+
+        with gzip.open(f"{dest}.gz", "rb") as compressed, open(dest, "wb") as out:
+            shutil.copyfileobj(compressed, out)
+        os.remove(f"{dest}.gz")
 
     def create_namespace(self, name):
         self.k8s_client(f"create namespace {name}")
@@ -656,7 +670,7 @@ class RemoteKubernetes(Remote):
 
             # kubectl cp takes one concrete path at a time - it does not expand globs.
             for path in paths:
-                self.k8s_client(f"cp default/{worker}:{path} {live_dir}/{path.split('/')[-1]}")
+                self.copy_from_pod(worker, path, f"{live_dir}/{path.split('/')[-1]}")
 
             self.kubectl_exec(
                 worker, f"mkdir -p {remote_snapshot_dir} && mv {pattern} {remote_snapshot_dir}/"
@@ -665,8 +679,7 @@ class RemoteKubernetes(Remote):
     def get_celery_logs(self, worker_home: str):
         logger.info('Collecting remote Celery logs')
         for worker in self.get_worker_pods():
-            cmd = f"cp default/{worker}:worker_{worker}.log celery/worker_{worker}.log"
-            self.k8s_client(cmd)
+            self.copy_from_pod(worker, f"worker_{worker}.log", f"celery/worker_{worker}.log")
 
     def get_export_files(self, worker_home: str):
         logger.info('Collecting YCSB export files')
@@ -677,9 +690,7 @@ class RemoteKubernetes(Remote):
         lines = self.kubectl_exec(worker, f"ls YCSB*/{pattern}")
         for line in lines:
             for member in line.decode("utf-8").split():
-                filename = member.split("/")[-1]
-                cmd = f"cp default/{worker}:{member} YCSB/{filename}"
-                self.k8s_client(cmd)
+                self.copy_from_pod(worker, member, f"YCSB/{member.split('/')[-1]}")
 
     def get_syncgateway_ycsb_logs(self, worker_home: str, sgs: SyncgatewaySettings, local_dir: str):
         pattern = f"{sgs.log_title}*"

@@ -11,7 +11,7 @@ os.environ.setdefault("WORKER_TYPE", "local")
 import numpy as np  # noqa: E402
 
 from perfrunner.helpers.metrics import per_query_recall  # noqa: E402
-from perfrunner.settings import ColumnarVectorSettings  # noqa: E402
+from perfrunner.settings import ColumnarVectorSettings, TestConfig  # noqa: E402
 from perfrunner.tests.analytics import ColumnarVectorSearchTest, VectorIndexDef  # noqa: E402
 
 
@@ -246,3 +246,16 @@ class KpiIdTest(TestCase):
         perfect_top10 = [list(range(10)), list(range(100, 110))]
         self.assertEqual(list(per_query_recall(perfect_top10, truth, 10)), [1.0, 1.0])
         self.assertEqual(list(per_query_recall(perfect_top10, truth, 100)), [0.1, 0.1])
+
+
+class ScanSweepConfigTest(TestCase):
+
+    def test_sweep_values_are_scan_test_configs(self):
+        sweep_config = TestConfig()
+        sweep_config.parse("tests/analytics/sql_suites_4n.test")
+        for test_name in sweep_config.sweep_settings.values:
+            path = f"tests/analytics/{test_name}.test"
+            self.assertTrue(os.path.isfile(path), path)
+            suite_config = TestConfig()
+            suite_config.parse(path)
+            self.assertTrue(suite_config.config.has_option("access", "sql_suite"), path)

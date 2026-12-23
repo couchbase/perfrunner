@@ -3559,16 +3559,14 @@ class ScanTest(AnalyticsTest):
                 script=script_file
             )
 
-    def _report_kpi(self, time_taken):
-        sql_suite = self.test_config.access_settings.sql_suite
+    def _report_kpi(self, time_taken, sql_suite):
         self.reporter.post(
             *self.metrics.analytics_time_taken(time_taken, sql_suite)
         )
 
     @with_stats
     @timeit
-    def all_operations(self):
-        sql_suite = self.test_config.access_settings.sql_suite
+    def all_operations(self, sql_suite):
         path = f"/data2/backup/analytics/SQL/{sql_suite}.sql"
         logger.info(f"Executing {sql_suite}.sql...")
         local.cbq(
@@ -3589,8 +3587,30 @@ class ScanTest(AnalyticsTest):
         self.restore_local()
         self.import_tables()
         self.sync()
-        time_taken = self.all_operations()
-        self.report_kpi(time_taken)
+        sql_suite = self.test_config.access_settings.sql_suite
+        time_taken = self.all_operations(sql_suite)
+        self.report_kpi(time_taken, sql_suite)
+
+
+class ScanSweepTest(ScanTest):
+    def run(self):
+        self.restore_local()
+        self.import_tables()
+        self.sync()
+
+        sweep = self.test_config.sweep_settings
+        test_dir = os.path.dirname(self.test_config.fname)
+        for i, test_name in enumerate(sweep.values):
+            if i:
+                time.sleep(sweep.cooldown)
+            # Each value is a ScanTest config: post under its KPI id and ShowFast title.
+            suite_config = TestConfig()
+            suite_config.parse(os.path.join(test_dir, f"{test_name}.test"))
+            self.test_config.name = suite_config.name
+            self.test_config.config["showfast"] = suite_config.config["showfast"]
+            sql_suite = suite_config.access_settings.sql_suite
+            time_taken = self.all_operations(sql_suite)
+            self.report_kpi(time_taken, sql_suite)
 
 
 class ColumnarVectorSearchTest(AnalyticsTest):
